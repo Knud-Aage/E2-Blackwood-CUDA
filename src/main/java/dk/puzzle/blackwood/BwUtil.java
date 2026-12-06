@@ -3,24 +3,51 @@ package dk.puzzle.blackwood;
 import dk.puzzle.io.JBlackwoodToBucas;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import java.util.function.ToIntFunction;
+import java.util.function.ToIntBiFunction;
 
 public final class BwUtil {
 
     public static final int[] SIDE_EDGES = {1, 5, 9, 13, 17};
     public static final int[] HEURISTIC_SIDES = {13, 16, 10};
-    public static final int[] BREAK_INDEXES_ALLOWED = {201, 206, 211, 216, 221, 225, 229, 233, 237, 239};
+    // Blackwood's 10-entry schedule, the default. ETERNITY_BREAK_INDEXES (comma-separated, the same variable the
+    // C# solver reads) overrides it, e.g. "201,206,211,216,221,225,229,233,237" for the 9-break ladder.
+    static final int[] DEFAULT_BREAK_INDEXES = {201, 206, 211, 216, 221, 225, 229, 233, 237, 239};
+    // The kernel's own FIRST_BREAK_INDEX #define (SolveBlackwoodKernel.cu); an override must start here.
+    static final int KERNEL_FIRST_BREAK_INDEX = 201;
+    public static final int[] BREAK_INDEXES_ALLOWED = parseBreakIndexes(System.getenv("ETERNITY_BREAK_INDEXES"));
     public static final int MAX_HEURISTIC_INDEX = 160;
+
+    /**
+     * The break schedule from ETERNITY_BREAK_INDEXES, or the default when it is unset. A value that does not
+     * parse, is not strictly increasing within 1..255, or does not start at KERNEL_FIRST_BREAK_INDEX is
+     * reported on stderr and the default is used instead.
+     */
+    static int[] parseBreakIndexes(String env) {
+        if (env == null || env.isBlank()) return DEFAULT_BREAK_INDEXES.clone();
+        try {
+            String[] parts = env.split(",");
+            int[] out = new int[parts.length];
+            for (int i = 0; i < parts.length; i++) {
+                out[i] = Integer.parseInt(parts[i].trim());
+                if (out[i] < 1 || out[i] > 255 || (i > 0 && out[i] <= out[i - 1])) {
+                    throw new IllegalArgumentException("entries must be strictly increasing within 1..255");
+                }
+            }
+            if (out[0] != KERNEL_FIRST_BREAK_INDEX) {
+                throw new IllegalArgumentException("first entry must be " + KERNEL_FIRST_BREAK_INDEX + " (the kernel's FIRST_BREAK_INDEX)");
+            }
+            return out;
+        } catch (IllegalArgumentException e) {
+            System.err.println("Ignoring invalid ETERNITY_BREAK_INDEXES=" + env + " (" + e.getMessage()
+                    + "), using the default " + java.util.Arrays.toString(DEFAULT_BREAK_INDEXES));
+            return DEFAULT_BREAK_INDEXES.clone();
+        }
+    }
 
     // Gives each hint's break-tolerant candidate table (see BlackwoodSolver.prepare()) one break
     // of budget at its own fill step, so a near-miss on one side doesn't dead-end the branch.
@@ -34,7 +61,25 @@ public final class BwUtil {
     // Kept OUT of BREAK_INDEXES_ALLOWED: that array also sets firstBreakIndex(), which every
     // ordinary cell uses to pick middlesNoBreak vs middlesWithBreak -- folding these in would drop
     // that cutoff from 201 to 34, making ~150+ unrelated cells break-tolerant too.
+    //
+    // Only granted when the hints are enabled (see getBreakArray). With hints off there is no hint
+    // cell to spend them on, so they would just pre-fund 4 extra breaks for ordinary cells: a
+    // ceiling of 14 instead of 10, which measured about +4 conflicts at every depth.
     public static final int[] HINT_BREAK_INDEXES = {34, 45, 188, 247};
+
+    // Ported from Eternity2_CPU's double-breaks branch (verified there: large-sample A/B shows a
+    // real depth improvement with no cost to final conflict count, once two table-construction
+    // jitter-coupling bugs were fixed -- see BlackwoodSolver.freshTableRandom and sortAndFreeze
+    // below). Allows a single cell (DOUBLE_BREAK_STEP) to accept a candidate with 2 simultaneous
+    // edge mismatches instead of the normal max of 1, as an absolute last resort. Default off.
+    static boolean DOUBLE_BREAK_ENABLED =
+            "true".equalsIgnoreCase(System.getenv("ETERNITY_DOUBLE_BREAK"));
+
+    // Which step gets to spend 2 breaks at once instead of 1, when DOUBLE_BREAK_ENABLED. Reuses
+    // BREAK_INDEXES_ALLOWED's own last (hardest/latest) unlock point -- see the CPU repo's BwUtil
+    // javadoc for the full rationale. The kernel's own DOUBLE_BREAK_STEP #define (SolveBlackwoodKernel.cu)
+    // MUST stay equal to this value -- nothing enforces that automatically.
+    static final int DOUBLE_BREAK_STEP = 239;
 
     public static final int[] BLACKWOOD_TO_THESIL = {
             0, 1, 6, 22, 17, 3, 8, 10, 12, 4, 7, 9, 18, 5, 15, 11, 20, 2, 14, 16, 19, 13, 21
@@ -130,7 +175,8 @@ public final class BwUtil {
                 sideBreaks++;
             }
         }
-        if ((breakCount == 0 || (breakCount == 1 && allowBreaks)) && sideBreaks == 0) {
+        int maxBreakCount = allowBreaks ? (DOUBLE_BREAK_ENABLED ? 2 : 1) : 0;
+        if (breakCount <= maxBreakCount && sideBreaks == 0) {
             out.add(new RotatedCandidate(leftBottom, score - 100000 * breakCount,
                     new BwRotatedPiece(piece.pieceNumber(), rotation, emittedTop, emittedRight, breakCount, heuristicSideCount)));
         }
@@ -146,22 +192,34 @@ public final class BwUtil {
 
     /** The 9 batch-level tables: descending by (Score + rand.nextInt(99)), jitter computed once per entry. */
     public static BwRotatedPiece[][] sortAndFreezeByScore(Map<Integer, List<RotatedCandidate>> grouped, Random rand) {
-        return sortAndFreeze(grouped, c -> c.score() + rand.nextInt(99));
+        return sortAndFreeze(grouped, rand, (c, r) -> c.score() + r.nextInt(99));
     }
 
     /** bottom_sides only, rebuilt fresh every solvePuzzle() call with a DIFFERENT formula. */
     public static BwRotatedPiece[][] sortAndFreezeBottomSides(Map<Integer, List<RotatedCandidate>> grouped, Random rand) {
-        return sortAndFreeze(grouped, c -> (c.rotatedPiece().heuristicSideCount() > 0 ? 100 : 0) + rand.nextInt(99));
+        return sortAndFreeze(grouped, rand, (c, r) -> (c.rotatedPiece().heuristicSideCount() > 0 ? 100 : 0) + r.nextInt(99));
     }
 
-    private static BwRotatedPiece[][] sortAndFreeze(Map<Integer, List<RotatedCandidate>> grouped, ToIntFunction<RotatedCandidate> keyFn) {
+    /**
+     * Each BUCKET (one leftBottom key) gets its own independently-seeded Random -- one nextLong()
+     * draw from seedSource regardless of bucket size -- instead of every bucket in this table
+     * sharing one sequential stream. Without this, DOUBLE_BREAK_ENABLED adding breakCount==2
+     * entries to some buckets shifts how many rand draws THOSE buckets consume, desyncing the
+     * tie-break jitter of every OTHER bucket processed afterward in the same table -- cells with
+     * nothing to do with the flag. Ported from Eternity2_CPU's double-breaks branch, where this was
+     * measured directly: fixing only the table-level Random (see BlackwoodSolver.freshTableRandom)
+     * was insufficient on its own.
+     */
+    private static BwRotatedPiece[][] sortAndFreeze(Map<Integer, List<RotatedCandidate>> grouped, Random seedSource,
+            ToIntBiFunction<RotatedCandidate, Random> keyFn) {
         BwRotatedPiece[][] result = new BwRotatedPiece[529][];
         for (Map.Entry<Integer, List<RotatedCandidate>> e : grouped.entrySet()) {
             record Keyed(int key, RotatedCandidate candidate) {
             }
+            Random bucketRand = new Random(seedSource.nextLong());
             List<Keyed> keyed = new ArrayList<>(e.getValue().size());
             for (RotatedCandidate c : e.getValue()) {
-                keyed.add(new Keyed(keyFn.applyAsInt(c), c)); // key computed ONCE, not resampled during sort
+                keyed.add(new Keyed(keyFn.applyAsInt(c, bucketRand), c)); // key computed ONCE, not resampled during sort
             }
             keyed.sort((a, b) -> Integer.compare(b.key(), a.key())); // descending, stable (matches LINQ OrderByDescending)
             BwRotatedPiece[] arr = new BwRotatedPiece[keyed.size()];
@@ -181,21 +239,26 @@ public final class BwUtil {
         return min; // 201
     }
 
-    /** Cumulative count of unlocked break-budget steps at or before each index. Mirrors Util.Get_Break_Array(). */
-    public static int[] getBreakArray() {
+    /**
+     * Cumulative count of unlocked break-budget steps at or before each index. Mirrors
+     * Util.Get_Break_Array(). When DOUBLE_BREAK_ENABLED, DOUBLE_BREAK_STEP unlocks 2 at once
+     * instead of 1 -- the one place in the schedule where breaksThisTurn can reach 2. The four
+     * HINT_BREAK_INDEXES grants are added only when {@code nonCenterHintsEnabled}.
+     */
+    public static int[] getBreakArray(boolean nonCenterHintsEnabled) {
         int[] arr = new int[256];
         int cumulative = 0;
         for (int i = 0; i < 256; i++) {
-            boolean unlockedHere = false;
+            int unlockedHere = 0;
             for (int allowed : BREAK_INDEXES_ALLOWED) {
-                if (allowed == i) { unlockedHere = true; break; }
+                if (allowed == i) { unlockedHere = (DOUBLE_BREAK_ENABLED && i == DOUBLE_BREAK_STEP) ? 2 : 1; break; }
             }
-            if (!unlockedHere) {
+            if (unlockedHere == 0 && nonCenterHintsEnabled) {
                 for (int allowed : HINT_BREAK_INDEXES) {
-                    if (allowed == i) { unlockedHere = true; break; }
+                    if (allowed == i) { unlockedHere = 1; break; }
                 }
             }
-            if (unlockedHere) cumulative++;
+            cumulative += unlockedHere;
             arr[i] = cumulative;
         }
         return arr;
@@ -302,20 +365,5 @@ public final class BwUtil {
 
     private static void appendUrl(StringBuilder url, int a, int b, int c, int d) {
         url.append((char) (a + 'a')).append((char) (b + 'a')).append((char) (c + 'a')).append((char) (d + 'a'));
-    }
-
-    public static Path saveBoard(BwRotatedPiece[] board, int maxSolveIndex, BwPiece[] pieceByNumber, Path outputDir)
-            throws IOException, NoSuchAlgorithmException {
-        String boardString = buildBoardString(board, pieceByNumber);
-        byte[] md5 = MessageDigest.getInstance("MD5").digest(boardString.getBytes(StandardCharsets.UTF_8));
-        StringBuilder hex = new StringBuilder();
-        for (byte b : md5) {
-            hex.append(String.format("%02x", b));
-        }
-        String filename = maxSolveIndex + "_" + hex + "_" + new Random().nextInt(1000000) + ".txt";
-        Files.createDirectories(outputDir);
-        Path file = outputDir.resolve(filename);
-        Files.writeString(file, boardString, StandardCharsets.UTF_8);
-        return file;
     }
 }

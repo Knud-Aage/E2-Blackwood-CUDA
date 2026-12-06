@@ -8,6 +8,14 @@ public final class BwGpuTables {
     public static final int NUM_TABLES = 14;
     public static final int KEY_SPACE = 529;
 
+    /**
+     * Written behind every candidate list: a record with break count 3, more than any step allows, so the kernel's scan
+     * stops on it without knowing how long the list is. MUST equal END_RECORD in SolveBlackwoodKernel.cu.
+     */
+    public static final int END_RECORD = 3 << 26;
+    /** Version of this table layout; the engine uploads it and the kernel refuses to search tables of another version. */
+    public static final int TABLE_FORMAT = 2;
+
     public static final int TABLE_CORNERS = 0;
     public static final int TABLE_LEFT_SIDES = 1;
     public static final int TABLE_TOP_SIDES = 2;
@@ -49,19 +57,26 @@ public final class BwGpuTables {
             int[] breakArray, int[] heuristicArray) {
     }
 
-    /** Packs one candidate into a single int32 -- see class BwGpuTables javadoc / plan for the bit layout. */
+    /**
+     * Packs one candidate into a single int32 -- see class BwGpuTables javadoc / plan for the bit
+     * layout. 2026-09-12: breakCount widened from 1 bit (0-1) to 2 bits (0-2) to support
+     * DOUBLE_BREAK_ENABLED (ported from Eternity2_CPU's double-breaks branch); heuristicSideCount
+     * shifted up by one bit accordingly (still 3 bits, 0-4 -- fits either way). Total bits used in
+     * byte3 goes from 6 to 7, still within the one byte. MUST stay in lockstep with
+     * SolveBlackwoodKernel.cu's bwBreakCount/bwHeuristicCount -- nothing enforces that automatically.
+     */
     static int pack(BwRotatedPiece p) {
         int b0 = p.pieceNumber() - 1;
         int b1 = p.topSide();
         int b2 = p.rightSide();
-        int b3 = p.rotations() | (p.breakCount() << 2) | (p.heuristicSideCount() << 3);
+        int b3 = p.rotations() | (p.breakCount() << 2) | (p.heuristicSideCount() << 4);
         return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
     }
 
     /**
      * Inverse of {@link #pack}. Used to convert a GPU result board (produced by
      * {@code SolveBlackwoodKernel.cu}, same bit layout) back into {@link BwRotatedPiece}s, e.g.
-     * for {@link BwUtil#saveBoard}. Empty cells (sentinel {@code -1}) are the caller's
+     * for {@link BwUtil#buildBoardString}. Empty cells (sentinel {@code -1}) are the caller's
      * responsibility to check for before calling this -- it doesn't special-case them.
      */
     public static BwRotatedPiece unpack(int rec) {
@@ -69,8 +84,8 @@ public final class BwGpuTables {
         int topSide = (rec >> 8) & 0xFF;
         int rightSide = (rec >> 16) & 0xFF;
         int rotations = (rec >> 24) & 0x3;
-        int breakCount = (rec >> 26) & 0x1;
-        int heuristicSideCount = (rec >> 27) & 0x7;
+        int breakCount = (rec >> 26) & 0x3;
+        int heuristicSideCount = (rec >> 28) & 0x7;
         return new BwRotatedPiece(pieceNumber, rotations, topSide, rightSide, breakCount, heuristicSideCount);
     }
 
@@ -90,6 +105,7 @@ public final class BwGpuTables {
         int[] csrOffset = new int[NUM_TABLES * KEY_SPACE];
         int[] csrCount = new int[NUM_TABLES * KEY_SPACE];
         List<Integer> payload = new ArrayList<>();
+        payload.add(END_RECORD);   // index 0: where every empty list points, and no real candidate is ever at 0
         for (int t = 0; t < NUM_TABLES; t++) {
             BwRotatedPiece[][] table = tables[t];
             for (int key = 0; key < KEY_SPACE; key++) {
@@ -105,6 +121,7 @@ public final class BwGpuTables {
                 for (BwRotatedPiece e : entries) {
                     payload.add(pack(e));
                 }
+                payload.add(END_RECORD);
             }
         }
 

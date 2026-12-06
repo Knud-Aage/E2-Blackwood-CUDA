@@ -20,6 +20,7 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Deque;
 import java.util.List;
+import java.util.function.UnaryOperator;
 
 /**
  * Given a bucas.name record link (any puzzle name), finds every connected
@@ -188,7 +189,7 @@ public class HoleSolver {
      * one unsolved region hit {@link #STEP_BUDGET_PER_REGION} before {@link RegionSolver}
      * could reach a conclusion either way (inconclusive -- more budget might find a
      * zero-conflict rearrangement). False means every unsolved region's search tree was
-     * fully exhausted within budget (backtrack()'s line 734 path) -- a genuine proof that no
+     * fully exhausted within budget (backtrack() returning false with budget to spare) -- a genuine proof that no
      * zero-conflict rearrangement exists for that exact piece pool, which more budget cannot
      * change. Meaningless (false) when repairedBoard is null, since nothing went unsolved.</p>
      */
@@ -213,6 +214,15 @@ public class HoleSolver {
      * tool shows; the computation itself is identical either way.
      */
     public static ConflictSolveResult solveConflicts(int[] board, PieceInventory inventory, boolean verbose, int trials) {
+        return solveConflicts(board, inventory, verbose, trials, 0);
+    }
+
+    /**
+     * As above; {@code searchRotationDegrees} is the BlackwoodSolver.ROTATE_INSTANCE_DEGREES the board was found under
+     * (0 in no-hints mode), so the tail optimizer knows which block of the un-rotated board is the end of the fill order.
+     */
+    public static ConflictSolveResult solveConflicts(int[] board, PieceInventory inventory, boolean verbose, int trials,
+                                                     int searchRotationDegrees) {
         CompatibilityIndex compat = new CompatibilityIndex(inventory.allOrientations, inventory.physicalMapping);
 
         // Copy first: applyCluePins may place a still-missing clue piece, and the
@@ -339,7 +349,7 @@ public class HoleSolver {
                 }
                 unsolvedCells.addAll(region);
                 // stepsTaken reaching the budget is the only way backtrack() returns false
-                // WITHOUT having proven the region unsolvable -- see line 682/732 vs. line 734.
+                // WITHOUT having proven the region unsolvable (the other false paths are a dead cell or an exhausted tree).
                 if (solver.stepsTaken >= STEP_BUDGET_PER_REGION) anyRegionBudgetExhausted = true;
             }
         }
@@ -390,7 +400,63 @@ public class HoleSolver {
             }
         }
 
+        if (repaired != null) {
+            // Last stage: exact search for a better arrangement of the last cells of the fill order (see TailOptimizer).
+            UnaryOperator<int[]> tail = b -> TailOptimizer.improve(b, pinned, searchRotationDegrees);
+            repaired = polishStage("Tail optimizer", repaired, verbose, tail);
+
+            // Then every swap-with-re-rotation and two-piece turn that lowers the count, with neutral steps in between
+            // (see PairMovePolish). Only worth it on boards near the keep threshold (13 without hints, 18 with), so it
+            // skips boards above 14 conflicts without hints and above 19 with.
+            UnaryOperator<int[]> pair = b -> PairMovePolish.improve(b, pinned, NON_CENTER_HINTS_ENABLED);
+            int[] afterPair = polishStage("Pair polish", repaired, verbose, pair);
+            if (afterPair != repaired) {
+                // moving pieces around can open the tail block up again
+                repaired = polishStage("Tail optimizer", afterPair, verbose, tail);
+            }
+
+            // Last, a randomised search that re-places 4 to 8 pieces exactly, round after round, and drifts across boards of
+            // equal cost (see PlateauLns). Same ceiling as the pair polish: it skips boards above 14 conflicts without hints
+            // and above 19 with.
+            int[] afterLns = polishStage("Plateau LNS", repaired, verbose,
+                    b -> PlateauLns.improve(b, pinned, NON_CENTER_HINTS_ENABLED));
+            if (afterLns != repaired) {
+                repaired = polishAfterPlateauGain(afterLns, verbose, pair, tail);
+            }
+        }
+
         return new ConflictSolveResult(finalBoard, repaired, anyRegionBudgetExhausted);
+    }
+
+    /**
+     * Runs one optional polish stage on {@code board} and returns its result when it has strictly fewer edge conflicts,
+     * otherwise {@code board} itself (same reference). A stage that throws leaves the board as it was: an optional
+     * improvement must never cost the caller the board the earlier stages already produced.
+     */
+    private static int[] polishStage(String name, int[] board, boolean verbose, UnaryOperator<int[]> stage) {
+        try {
+            int[] improved = stage.apply(board);
+            if (improved == null) return board;
+            int before = findConflicts(board).size(), after = findConflicts(improved).size();
+            if (after >= before) return board;
+            if (verbose) {
+                System.out.println(name + ": " + before + " -> " + after + " edge conflicts.");
+            }
+            return improved;
+        } catch (RuntimeException e) {
+            System.err.println("HoleSolver: " + name + " failed, keeping the board as it was: " + e);
+            return board;
+        }
+    }
+
+    /**
+     * What runs once the plateau LNS has lowered the count. The LNS re-places 2 to 8 pieces, which can open up a one- or two-piece move for the
+     * pair polish as well as the tail block for the tail optimizer, so both get another pass: the pair polish first, then the tail optimizer on
+     * whatever that left (the tail optimizer runs even when the pair polish found nothing, as it did before this method existed).
+     */
+    static int[] polishAfterPlateauGain(int[] afterLns, boolean verbose, UnaryOperator<int[]> pair, UnaryOperator<int[]> tail) {
+        int[] afterPair = polishStage("Pair polish", afterLns, verbose, pair);
+        return polishStage("Tail optimizer", afterPair, verbose, tail);
     }
 
     // ------------------------------------------------------------------
@@ -420,11 +486,6 @@ public class HoleSolver {
         }
     }
 
-    /**
-     * Same physId/rotation grid format EternitySolver's saveFullBoardVariant
-     * writes (Raw_Board_Output_*.txt), for direct compatibility with
-     * BoardImporter and anything else that already consumes that format.
-     */
     /**
      * Same physId/rotation grid format EternitySolver's saveFullBoardVariant
      * writes (Raw_Board_Output_*.txt), for direct compatibility with
@@ -538,6 +599,15 @@ public class HoleSolver {
     }
 
     private static int[] decodeBoard(String boardEdges, int[] colorMap) {
+        if (boardEdges.length() != 4 * 256) {
+            throw new IllegalArgumentException("board_edges must be 1024 characters, got " + boardEdges.length());
+        }
+        for (int i = 0; i < boardEdges.length(); i++) {
+            int colour = boardEdges.charAt(i) - 'a';
+            if (colour < 0 || colour >= colorMap.length) {
+                throw new IllegalArgumentException("board_edges has an invalid colour character '" + boardEdges.charAt(i) + "' at " + i);
+            }
+        }
         int[] board = new int[256];
         for (int i = 0; i < 256; i++) {
             // BucasExporter's own encoding uses the literal string "aaaa" as a

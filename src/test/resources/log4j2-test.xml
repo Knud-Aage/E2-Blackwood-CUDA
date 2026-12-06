@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Logging for the unit tests: console only.
+
+  Log4j loads log4j2-test.xml in preference to log4j2.xml whenever it is on the classpath. Without this file the tests
+  used the production config, whose rolling file is logs/eternity_gpu.log relative to the working directory, so running
+  mvn test (or a test from the IDE) in the live repo folder wrote test lines (fake boards, fake Drive uploads, test
+  threads such as test-scorer-failure) into the log of the running solver.
+-->
+<Configuration status="WARN">
+    <Appenders>
+        <Console name="Console" target="SYSTEM_OUT">
+            <PatternLayout pattern="[%d{HH:mm:ss}] [%-5level] %msg%n"/>
+        </Console>
+    </Appenders>
+
+    <Loggers>
+        <Root level="info">
+            <AppenderRef ref="Console"/>
+        </Root>
+    </Loggers>
+</Configuration>

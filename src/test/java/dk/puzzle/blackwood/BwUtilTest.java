@@ -147,7 +147,7 @@ class BwUtilTest {
         // not be dragged down to 34 by the hint-specific early break points.
         assertEquals(201, BwUtil.firstBreakIndex());
 
-        int[] arr = BwUtil.getBreakArray();
+        int[] arr = BwUtil.getBreakArray(true);
         assertEquals(0, arr[33]);
         assertEquals(1, arr[34]);
         assertEquals(1, arr[44]);
@@ -169,6 +169,50 @@ class BwUtilTest {
         assertEquals(13, arr[246]);
         assertEquals(14, arr[247]);
         assertEquals(14, arr[255]);
+    }
+
+    @Test
+    void testBreakArrayWithoutHintsIsJustTheGeneralSchedule() {
+        // Regression: the four hint grants (34/45/188/247) used to be applied even with hints off,
+        // raising the ceiling from Blackwood's 10 to 14 and costing ~4 conflicts at every depth.
+        int[] arr = BwUtil.getBreakArray(false);
+        for (int i = 0; i < BwUtil.BREAK_INDEXES_ALLOWED[0]; i++) {
+            assertEquals(0, arr[i], "no break budget may exist before the first general break step, at " + i);
+        }
+        int[] expected = new int[256];
+        int cumulative = 0;
+        for (int i = 0; i < 256; i++) {
+            for (int allowed : BwUtil.BREAK_INDEXES_ALLOWED) {
+                if (allowed == i) cumulative += (BwUtil.DOUBLE_BREAK_ENABLED && i == BwUtil.DOUBLE_BREAK_STEP) ? 2 : 1;
+            }
+            expected[i] = cumulative;
+        }
+        assertArrayEquals(expected, arr);
+        assertEquals(BwUtil.BREAK_INDEXES_ALLOWED.length + (BwUtil.DOUBLE_BREAK_ENABLED ? 1 : 0), arr[255],
+                "with hints off the final ceiling must equal the schedule length");
+        assertEquals(1, arr[201]);
+    }
+
+    @Test
+    void testParseBreakIndexes() {
+        assertArrayEquals(BwUtil.DEFAULT_BREAK_INDEXES, BwUtil.parseBreakIndexes(null));
+        assertArrayEquals(BwUtil.DEFAULT_BREAK_INDEXES, BwUtil.parseBreakIndexes("  "));
+        assertArrayEquals(new int[]{201, 206, 211, 216, 221, 225, 229, 233, 237},
+                BwUtil.parseBreakIndexes("201,206, 211,216,221,225,229,233,237"));
+        // Rejected, falls back to the default: not a number, not increasing, out of range, wrong first entry.
+        assertArrayEquals(BwUtil.DEFAULT_BREAK_INDEXES, BwUtil.parseBreakIndexes("201,x"));
+        assertArrayEquals(BwUtil.DEFAULT_BREAK_INDEXES, BwUtil.parseBreakIndexes("201,206,206"));
+        assertArrayEquals(BwUtil.DEFAULT_BREAK_INDEXES, BwUtil.parseBreakIndexes("201,256"));
+        assertArrayEquals(BwUtil.DEFAULT_BREAK_INDEXES, BwUtil.parseBreakIndexes("206,211"));
+        // The default is handed out as a copy, so a caller can't change it.
+        assertNotSame(BwUtil.DEFAULT_BREAK_INDEXES, BwUtil.parseBreakIndexes(null));
+    }
+
+    @Test
+    void testHintGrantsAddExactlyFourBreaksWhenHintsEnabled() {
+        int[] off = BwUtil.getBreakArray(false);
+        int[] on = BwUtil.getBreakArray(true);
+        assertEquals(BwUtil.HINT_BREAK_INDEXES.length, on[255] - off[255]);
     }
 
     @Test

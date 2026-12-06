@@ -47,7 +47,7 @@ java -cp "target/classes;$(cat cp.txt)" dk.puzzle.blackwood.BlackwoodGpuRunner
 ```
 
 Saved boards land in `~/EternitySolutions_GPU/` as three files per board: a bucas-linked
-raw board, a physical piece layout, and a Blackwood-numbered baseboard usable as a future seed.
+raw board, a physical piece layout, and a Blackwood-numbered baseboard (the form the C# solver writes).
 
 ## Configuration
 
@@ -58,10 +58,6 @@ All optional, all environment variables:
 | `ETERNITY_GPU_NUM_THREADS` | `1024` | Independent DFS searches. **16384 measured best** at production scale; the default is conservative. |
 | `ETERNITY_GPU_SOLUTIONS_DIR` | `~/EternitySolutions_GPU` | Where boards are saved. |
 | `ETERNITY_GPU_TABLE_VARIANTS` | `16` | Independently-jittered candidate-table copies. Each thread picks one per attempt instead of the whole population sharing one frozen ordering (see below). |
-| `ETERNITY_GPU_SEEDING` | **disabled** | `true` resumes attempts from saved boards instead of starting every one from a random corner (see below). |
-| `ETERNITY_GPU_SEED_SAMPLING` | enabled | `false` picks the seed pool as a strict top-K by depth. Enabled, it draws the pool by depth-weighted random sampling, so restarts don't all resume from the identical elite boards (see below). |
-| `ETERNITY_GPU_FRESH_FRACTION` | `40` | Percent of attempts that ignore seeds and start from a random corner. The explore/exploit dial (see below). |
-| `ETERNITY_GPU_MAX_RETREAT` | `100` | How far back from a seed's tip a resuming thread may pull. Drawn uniformly in `[0, N]`, so the mean pull-back is `N/2` (see below). |
 | `ETERNITY_GPU_SHARED_CACHE` | enabled | `false` reads the four hot per-step tables from `__constant__` rather than a `__shared__` copy. |
 | `ETERNITY_NODE_CAP` | `50000000000` | Nodes before a CPU-side attempt restarts. Blackwood's own value; 25B/50B/100B measured indistinguishable. |
 | `ETERNITY_DRIVE_UPLOAD` | enabled | `false` disables Google Drive mirroring (see below). |
@@ -111,8 +107,8 @@ Two things make it work on a GPU:
 - **One DFS per thread, not per warp.** Candidate fan-out is small enough that dedicating 32
   lanes to a single search node wastes most of them.
 
-Search state resets only at *epoch* boundaries (`EPOCH_LAUNCHES`, default 20,000), when candidate
-tables are rebuilt and re-randomised.
+Search state resets only at *epoch* boundaries (`EPOCH_LAUNCHES`, default 20,000, settable with
+`ETERNITY_GPU_EPOCH_LAUNCHES`), when candidate tables are rebuilt and re-randomised.
 
 ### Per-thread candidate diversity
 
@@ -136,44 +132,28 @@ cache line; splitting into N copies trades some of that reuse for diversity. At 
 still land on each copy, and the total footprint (16 x ~154KB =~ 2.5MB) is trivial next to a modern
 card's L2 -- but this trade-off is why the number isn't simply maxed out.
 
-### Seeding is off by default
+### The runner never seeds
 
-Resuming attempts from saved boards lets the search start at the frontier instead of re-deriving
-250 pieces of known progress — but the project's own A/B testing found that, however that resuming
-is tuned, it never once produced a board better than what was already in the seed pool. A
-[`BlackwoodGpuFreshFractionHarness`](../Eternity/src/test/java/dk/puzzle/blackwood/BlackwoodGpuFreshFractionHarness.java)
-run (4 arms x 180s, identical 59-board seed pool) found best-board results tied across 0/25/50%
-fresh-start mixing (all 13) with median quality degrading monotonically as more exploration was
-mixed in; a separate retreat distance A/B found the same shape — perturbing further from a seed
-made results more diverse and *worse*, never better. That is the signature of a narrow local
-optimum: reliable at reproducing what is already known, never observed to exceed it. It matches
-Blackwood's own account of his 470/480 record — a month of continuous, unseeded random-restart
-search on one PC, his own word for it "luck," not refinement of a near-miss.
+Every attempt starts from a random corner, also right after a restart. The runner used to be able to
+resume attempts from saved boards (`ETERNITY_GPU_SEEDING`), and it put the boards of its last checkpoint
+back at every start. Both were removed on 2026-12-04, for two reasons:
 
-Over a short horizon seeded search does clearly win (the same harness measured unseeded's best at
-18 against seeded's 13, since a cold start can't climb to competitive depth in 180 seconds), so
-this is a bet on where the ceiling is, not a claim that seeding is worthless. If the goal is a
-steady stream of already-known-quality boards, re-enable it. If the goal is finding something past
-what the pool already has, exploiting a peak that has never yielded anything better is the wrong
-tool regardless of how well the exploitation is tuned.
+- **Seeding never found anything better than the seeds.** A
+  [`BlackwoodGpuFreshFractionHarness`](../Eternity/src/test/java/dk/puzzle/blackwood/BlackwoodGpuFreshFractionHarness.java)
+  run (4 arms x 180s, identical 59-board seed pool) tied on the best board across 0/25/50% fresh starts
+  (all 13), and pulling back further from a seed made the results more diverse and worse. That matches
+  Blackwood's account of his 470/480 record: a month of unseeded random restarts, "luck" in his own word.
+- **It costs good boards.** Over eight production runs on the 9-break schedule (Nov 21 to Dec 3), each
+  counted after its first 10 trillion nodes, the four that started from the checkpoint gave 0.38 to 0.52
+  boards of 14 conflicts or fewer per trillion nodes, the four clean ones 0.85 to 0.97.
 
-Set `ETERNITY_GPU_SEEDING=true` to resume the old behaviour. Three things exist to make seeded runs
-less repetitive if you do:
+The checkpoint folder is still written at every harvest, but nothing reads it back. The class that read saved
+boards is deleted, and the engine has no method that takes seeds: it always passes the kernel 0 seeds and a null
+address where the boards used to be. `GpuNeverSeedsTest` fails if any of this comes back.
 
-- **Persistent duplicate suppression.** Completed boards are fingerprinted (SHA-256 of the bucas
-  encoding) into `.saved_completed_boards` in the output directory, so a board found in an earlier
-  run is not saved or uploaded again. Deduping on the *completed* board matters: two different
-  partial boards in one lineage can complete to the identical 256-piece result. With this measuring
-  it for the first time, the actual repeat rate turned out to be **80%** — over 352 launches, 10
-  boards cleared the conflict threshold and 8 were boards already found in earlier runs.
-- **Depth-weighted seed sampling** (`ETERNITY_GPU_SEED_SAMPLING`, on by default *within* seeded
-  mode). The pool is drawn by weighted random sampling rather than a strict top-K, so each run
-  resumes from a different slice instead of the identical elite boards every time.
-- **`ETERNITY_GPU_FRESH_FRACTION` and `ETERNITY_GPU_MAX_RETREAT`.** Percent of attempts starting
-  fresh, and how far a resuming thread pulls back from its seed's tip (drawn uniformly in `[0, N]`,
-  so the mean pull-back is `N/2`). These are exactly the dials the A/B above already swept — raising
-  them did not find better boards, only worse medians at an unchanged best. Don't raise either to
-  fight the duplicate rate expecting it to surface something new; the evidence above says it won't.
+Completed boards are fingerprinted (SHA-256 of the bucas encoding) into `.saved_completed_boards` in the
+output directory, so a board found in an earlier run is not saved or uploaded again. This works on the
+*completed* board because two different partial boards can complete to the identical 256-piece result.
 
 ### Break schedule
 

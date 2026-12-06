@@ -4,32 +4,43 @@ import dk.puzzle.blackwood.BwGpuTables;
 import jcuda.Pointer;
 import jcuda.Sizeof;
 import jcuda.driver.*;
-import jcuda.runtime.JCuda;
 
 import java.util.Arrays;
-import java.util.List;
 
 import static jcuda.driver.JCudaDriver.*;
 
 public class BlackwoodGpuEngine {
 
     private static final int MAX_THREADS = 20_000;
-    // Headroom over the real, measured sizes (BwGpuTablesTest: payload ~38,675, bottomRawPayload
-    // exactly 56) -- not the plan's rough pre-implementation estimate (~32,600). Keep these two
+    // Headroom over the real, measured sizes. Baseline (DOUBLE_BREAK_ENABLED=false): payload
+    // ~38,675, bottomRawPayload exactly 56. 2026-09-12: bumped from 50,000 after porting
+    // DOUBLE_BREAK_ENABLED from Eternity2_CPU -- breakCount==2 candidates require BOTH sides to
+    // mismatch (22x22=484 raw (left,bottom) combinations per rotation) vs. breakCount<=1's single
+    // exact-match point or one-sided 22-wide cross, so allowing it roughly 10x's the payload of
+    // every allowBreaks=true table (topSides, rightSidesWithBreaks, middlesWithBreak, the 4 hint
+    // tables): measured 418,311 with the flag on. Caught by an actual smoke-test run, not by
+    // compilation or the existing unit tests, which only exercise the flag-off default. Keep these
     // constants in sync with BwGpuTablesTest's own thresholds if either ever needs to move.
-    private static final int MAX_PAYLOAD_SIZE = 50_000;
+    private static final int MAX_PAYLOAD_SIZE = 500_000;
     private static final int MAX_BOTTOM_PAYLOAD_SIZE = 96;
     // Independently-jittered copies of the main payload a thread can be assigned to for the
     // lifetime of one attempt, so 16384 threads stop sharing one frozen candidate ordering for an
-    // entire epoch. d_payload is sized MAX_PAYLOAD_SIZE * MAX_TABLE_VARIANTS; at 50,000 ints each,
-    // 64 variants is 12.8 MB of global memory -- trivial next to an 8 GB card. Headroom over any
-    // realistic numVariants, same convention as MAX_THREADS/MAX_SEEDS.
+    // entire epoch. d_payload is sized MAX_PAYLOAD_SIZE * MAX_TABLE_VARIANTS; at 500,000 ints each,
+    // 64 variants is 128 MB of global memory -- still trivial next to an 8 GB card. Headroom over
+    // any realistic numVariants, same convention as MAX_THREADS.
     private static final int MAX_TABLE_VARIANTS = 64;
 
     private static final String PRODUCTION_PTX = "SolveBlackwoodKernel.ptx";
     private static final String PROFILE_PTX = "SolveBlackwoodKernel.profile.ptx";
     /** Must match BW_PC_SLOTS in SolveBlackwoodKernel.cu. */
     public static final int PROFILE_COUNTER_SLOTS = 16;
+
+    /** Must match DEEP_STATS_MIN / DEEP_STATS_SLOTS / DEEP_STRIDE in SolveBlackwoodKernel.cu. */
+    public static final int DEEP_STATS_MIN = 249;
+    public static final int DEEP_STATS_SLOTS = 8;
+    public static final int DEEP_STRIDE = 257;
+    /** Most boards one launch can hand back; the kernel keeps counting arrivals past its capacity. */
+    public static final int MAX_DEEP_CAPACITY = 16_384;
 
     private CUfunction blackwoodDfsFunction;
     private CUfunction blackwoodDfsSharedFunction;
@@ -66,23 +77,29 @@ public class BlackwoodGpuEngine {
     private CUdeviceptr d_persistBestBoard;
     private CUdeviceptr d_persistBestPiecesPlaced;
     private CUdeviceptr d_needsInit;
+    // Per-thread node count for the thread's CURRENT attempt (across however many launches it has
+    // run), independent of d_totalNodes' launch-wide sum. 0 unless attemptNodeCap is set -- see
+    // configureAttemptNodeCap.
+    private CUdeviceptr d_persistAttemptNodeCount;
+    private volatile long attemptNodeCap = 0L;
     private CUdeviceptr d_profileCounters; // null unless profilingEnabled
     // Which of the numTableVariants independently-jittered payload copies this thread is using for
     // the lifetime of its current attempt -- chosen once (alongside bsPayload) when a new attempt
     // starts, persisted unchanged across launches like every other per-attempt field. Defaults to
-    // numTableVariants=1 (payloadStride == the single uploaded payload's own length), which is
-    // exactly today's shared-table behaviour, so this is off unless deliberately turned up.
+    // numTableVariants=1 (every thread reads variant 0; payloadStride is MAX_PAYLOAD_SIZE, set by
+    // uploadTables), which is exactly today's shared-table behaviour, so this is off unless
+    // deliberately turned up.
     private CUdeviceptr d_persistTableVariant;
 
-    // Seeding from previously saved deep boards. numSeeds == 0 keeps the original
-    // always-start-from-a-random-corner behaviour, so seeding is strictly opt-in.
-    private static final int MAX_SEEDS = 512;
-    private CUdeviceptr d_seedBoards;
-    private CUdeviceptr d_seedDepths;
-    private CUdeviceptr d_seedShortfalls;
-    private volatile int numSeeds = 0;
-    private volatile int maxRetreat = 0;
-    private volatile int freshFractionPercent = 0;
+    // Deep-board capture (see recordDeepArrival in SolveBlackwoodKernel.cu). Off until
+    // configureDeepCapture is called with a minimum depth.
+    private CUdeviceptr d_deepBoards;
+    private CUdeviceptr d_deepCount;
+    private CUdeviceptr d_deepArrivals;
+    private volatile int deepMinDepth = 0;
+    private volatile int deepCapacity = 4096;
+    private volatile DeepCapture lastDeepCapture;
+
     private volatile int numTableVariants = 1;
     private volatile int payloadStride = 0;
 
@@ -100,7 +117,6 @@ public class BlackwoodGpuEngine {
      */
     public BlackwoodGpuEngine(boolean profilingEnabled) {
         this.profilingEnabled = profilingEnabled;
-        JCuda.cudaSetDeviceFlags(JCuda.cudaDeviceScheduleBlockingSync);
         initCUDA();
     }
 
@@ -110,7 +126,11 @@ public class BlackwoodGpuEngine {
         CUdevice device = new CUdevice();
         cuDeviceGet(device, 0);
         CUcontext cuContext = new CUcontext();
-        cuCtxCreate(cuContext, 0, device);
+        // The blocking-sync flag has to go on THIS driver-API context. The runtime-API
+        // cudaSetDeviceFlags call this replaced only configures the device's primary context,
+        // which this engine never uses, so cuCtxSynchronize() was spin-waiting a CPU core for the
+        // whole 5-8 s launch.
+        cuCtxCreate(cuContext, CUctx_flags.CU_CTX_SCHED_BLOCKING_SYNC, device);
 
         cuModule = new CUmodule();
         cuModuleLoad(cuModule, profilingEnabled ? PROFILE_PTX : PRODUCTION_PTX);
@@ -151,72 +171,16 @@ public class BlackwoodGpuEngine {
         d_persistBestPiecesPlaced               = alloc((long) MAX_THREADS * Sizeof.INT);
         d_needsInit                             = alloc((long) MAX_THREADS * Sizeof.INT);
         d_persistTableVariant                   = alloc((long) MAX_THREADS * Sizeof.INT);
+        d_persistAttemptNodeCount               = alloc((long) MAX_THREADS * Sizeof.LONG);
 
-        d_seedBoards     = alloc((long) MAX_SEEDS * 256 * Sizeof.INT);
-        d_seedDepths     = alloc((long) MAX_SEEDS * Sizeof.INT);
-        d_seedShortfalls = alloc(Sizeof.INT);
+        d_deepBoards   = alloc((long) MAX_DEEP_CAPACITY * DEEP_STRIDE * Sizeof.INT);
+        d_deepCount    = alloc(Sizeof.INT);
+        d_deepArrivals = alloc((long) DEEP_STATS_SLOTS * Sizeof.LONG);
 
         if (profilingEnabled) {
             d_profileCounters = alloc((long) PROFILE_COUNTER_SLOTS * Sizeof.LONG);
             resetProfileCounters();
         }
-    }
-
-    /**
-     * Supplies saved boards for threads to resume from instead of starting at a random corner.
-     * Each seed is a 256-entry step-ordered array of {@code (pieceNumber << 2) | rotation}, negative
-     * where the seed ends -- see {@code BwSeedLoader}.
-     *
-     * <p>{@code maxRetreat} is how far back from a seed's own tip a thread may randomly pull before
-     * resuming. Some spread is essential: candidate ORDER is global, so threads resuming the same
-     * board at the same depth would walk identical orders and duplicate each other's work.</p>
-     *
-     * <p>Takes effect on the next fresh attempt (i.e. after {@link #resetEpoch()}); already-running
-     * threads keep the search state they have.</p>
-     *
-     * @param seeds      step-ordered encodings, each 256 long
-     * @param depths     how many steps each seed covers
-     * @param maxRetreat 0 means every thread resumes at its seed's full depth
-     * @param freshFractionPercent percentage of attempts that ignore the seeds entirely and start
-     *                             from a random corner. 0 means every attempt seeds, which confines
-     *                             the whole population to variations of the supplied boards -- with
-     *                             no way for a genuinely new board to enter the pool.
-     */
-    public void uploadSeeds(List<int[]> seeds, int[] depths, int maxRetreat, int freshFractionPercent) {
-        if (seeds.size() != depths.length) {
-            throw new IllegalArgumentException("seeds/depths length mismatch: " + seeds.size() + " vs " + depths.length);
-        }
-        if (seeds.size() > MAX_SEEDS) {
-            throw new IllegalArgumentException("seed count " + seeds.size() + " exceeds MAX_SEEDS=" + MAX_SEEDS);
-        }
-        if (maxRetreat < 0) throw new IllegalArgumentException("maxRetreat must be >= 0, was " + maxRetreat);
-        if (freshFractionPercent < 0 || freshFractionPercent > 100) {
-            throw new IllegalArgumentException("freshFractionPercent must be 0..100, was " + freshFractionPercent);
-        }
-
-        if (seeds.isEmpty()) {
-            this.numSeeds = 0;
-            return;
-        }
-
-        int[] flat = new int[seeds.size() * 256];
-        for (int s = 0; s < seeds.size(); s++) {
-            int[] seed = seeds.get(s);
-            if (seed.length != 256) {
-                throw new IllegalArgumentException("seed " + s + " has length " + seed.length + ", expected 256");
-            }
-            System.arraycopy(seed, 0, flat, s * 256, 256);
-        }
-        cuMemcpyHtoD(d_seedBoards, Pointer.to(flat), (long) flat.length * Sizeof.INT);
-        cuMemcpyHtoD(d_seedDepths, Pointer.to(depths), (long) depths.length * Sizeof.INT);
-        this.numSeeds = seeds.size();
-        this.maxRetreat = maxRetreat;
-        this.freshFractionPercent = freshFractionPercent;
-    }
-
-    /** Number of seeds currently in use; 0 means threads start from a random corner. */
-    public int getNumSeeds() {
-        return numSeeds;
     }
 
     /**
@@ -235,12 +199,22 @@ public class BlackwoodGpuEngine {
     }
 
     /**
+     * Forces a thread to abandon its current attempt and start a fresh one (same random-corner,
+     * random-table-variant draw as genuine exhaustion) once that attempt has spent more than
+     * {@code cap} nodes, however many launches it has taken. 0 means off -- an attempt only ever
+     * ends on genuine exhaustion or a solved board, today's behaviour.
+     */
+    public void configureAttemptNodeCap(long cap) {
+        if (cap < 0) throw new IllegalArgumentException("cap must be >= 0 (0 = off), was " + cap);
+        this.attemptNodeCap = cap;
+    }
+
+    /**
      * Reads back every thread's own best-ever board this epoch ({@code d_persistBestBoard}), as
      * {@code numThreads} consecutive 256-entry blocks of packed candidate records.
      *
      * <p>{@link #runBlackwoodDfs} only ever surfaces the single globally deepest board, which is
-     * not enough to judge a population: with seeding on, that one board is usually just the deepest
-     * seed replayed back, identical across configurations. Reading the whole population is what
+     * not enough to judge a population. Reading the whole population is what
      * makes it possible to ask how many DISTINCT boards a configuration actually produced and how
      * good they are -- the questions that decide whether exploration is paying for itself.</p>
      */
@@ -251,18 +225,6 @@ public class BlackwoodGpuEngine {
         int[] out = new int[numThreads * 256];
         cuMemcpyDtoH(Pointer.to(out), d_persistBestBoard, (long) numThreads * 256 * Sizeof.INT);
         return out;
-    }
-
-    /**
-     * Threads whose seed replay stopped short of its target depth since the last reset. Persistently
-     * high means the seed boards are not reachable through the current candidate tables -- e.g.
-     * boards produced under a different piece numbering or a different break schedule.
-     */
-    public int readAndResetSeedShortfalls() {
-        int[] out = new int[1];
-        cuMemcpyDtoH(Pointer.to(out), d_seedShortfalls, Sizeof.INT);
-        cuMemcpyHtoD(d_seedShortfalls, Pointer.to(new int[]{0}), Sizeof.INT);
-        return out[0];
     }
 
     /** Zeroes the divergence counters. Call before a measured batch of launches. */
@@ -299,9 +261,19 @@ public class BlackwoodGpuEngine {
     }
 
     private void uploadConstant(String symbol, int[] data, long bytes) {
+        if ((long) data.length * Sizeof.INT != bytes) {
+            // A short array would make the copy read past the end of the Java array (JNI does not check).
+            throw new IllegalStateException("host table for " + symbol + " has " + data.length + " ints, expected "
+                    + bytes / Sizeof.INT);
+        }
         CUdeviceptr ptr = new CUdeviceptr();
         long[] size = new long[1];
         cuModuleGetGlobal(ptr, size, cuModule, symbol);
+        if (size[0] != bytes) {
+            throw new IllegalStateException("kernel constant " + symbol + " is " + size[0] + " bytes in "
+                    + (profilingEnabled ? PROFILE_PTX : PRODUCTION_PTX) + " but the host is about to upload " + bytes
+                    + " -- host and kernel are out of step (NUM_TABLES / KEY_SPACE / MAX_BOTTOM_PAYLOAD), rebuild the PTX");
+        }
         cuMemcpyHtoD(ptr, Pointer.to(data), bytes);
     }
 
@@ -330,6 +302,9 @@ public class BlackwoodGpuEngine {
      */
     public void uploadTables(BwGpuTables.MultiVariantTableSet tables) {
         int numVariants = tables.payloadVariants().length;
+        if (numVariants < 1) {
+            throw new IllegalStateException("table set has no payload variants");
+        }
         if (numVariants > MAX_TABLE_VARIANTS) {
             throw new IllegalStateException("numVariants " + numVariants
                     + " exceeds MAX_TABLE_VARIANTS=" + MAX_TABLE_VARIANTS);
@@ -339,12 +314,22 @@ public class BlackwoodGpuEngine {
             throw new IllegalStateException("candidate payload size " + payloadLength
                     + " exceeds MAX_PAYLOAD_SIZE=" + MAX_PAYLOAD_SIZE + " -- bump the buffer (see BwGpuTablesTest for the real measured size)");
         }
-        if (tables.bottomRawPayload().length > MAX_BOTTOM_PAYLOAD_SIZE) {
+        if (tables.bottomRawPayload().length + 23 > MAX_BOTTOM_PAYLOAD_SIZE) {   // the kernel adds an END record per left colour
             throw new IllegalStateException("bottomRawPayload size " + tables.bottomRawPayload().length
                     + " exceeds MAX_BOTTOM_PAYLOAD_SIZE=" + MAX_BOTTOM_PAYLOAD_SIZE + " -- bump the buffer");
         }
+        // Validate every variant BEFORE touching the device, so a bad set cannot leave the
+        // constants of the new tables paired with the payload of the old ones.
+        for (int v = 0; v < numVariants; v++) {
+            int len = tables.payloadVariants()[v].length;
+            if (len != payloadLength) {
+                throw new IllegalStateException("variant " + v + " has payload length " + len
+                        + ", expected " + payloadLength + " -- all variants must be equal length (see BwGpuTables.buildVariants)");
+            }
+        }
 
         long csrBytes = (long) BwGpuTables.NUM_TABLES * BwGpuTables.KEY_SPACE * Sizeof.INT;
+        uploadConstant("c_tableFormat", new int[]{BwGpuTables.TABLE_FORMAT}, Sizeof.INT);
         uploadConstant("c_csrOffset", tables.csrOffset(), csrBytes);
         uploadConstant("c_csrCount", tables.csrCount(), csrBytes);
         uploadConstant("c_bottomRawOffset", tables.bottomRawOffset(), 23L * Sizeof.INT);
@@ -360,24 +345,77 @@ public class BlackwoodGpuEngine {
 
         for (int v = 0; v < numVariants; v++) {
             int[] variant = tables.payloadVariants()[v];
-            if (variant.length != payloadLength) {
-                throw new IllegalStateException("variant " + v + " has payload length " + variant.length
-                        + ", expected " + payloadLength + " -- all variants must be equal length (see BwGpuTables.buildVariants)");
-            }
             CUdeviceptr slice = d_payload.withByteOffset((long) v * MAX_PAYLOAD_SIZE * Sizeof.INT);
             cuMemcpyHtoD(slice, Pointer.to(variant), (long) variant.length * Sizeof.INT);
         }
         this.numTableVariants = numVariants;
         this.payloadStride = MAX_PAYLOAD_SIZE;
+        // Persisted resume cursors and variant indices refer to the tables just replaced (and a
+        // variant index can now be >= numVariants), so enforce the documented resetEpoch()
+        // requirement here instead of trusting every caller to remember it.
+        resetEpoch();
     }
 
     public record GpuResult(int newHighScore, boolean solved, long nodesTaken, int[] threadDepths) {
     }
 
     /**
-     * Launches one batch: {@code numThreads} threads, each running one full Blackwood attempt
-     * from a fresh step-0 seed
-     * -- The algorithm always starts fresh). {@code bestBoardOut} is only overwritten if
+     * What one launch handed back through the deep-board buffer.
+     *
+     * @param minDepth        the capture threshold the launch ran with
+     * @param arrivals        forward steps that reached {@code minDepth} or deeper, including those past the
+     *                        buffer's capacity (which were counted but not stored)
+     * @param captured        boards actually stored, {@code min(arrivals, capacity)}
+     * @param flat            {@code captured} consecutive blocks of {@link #DEEP_STRIDE} ints: 256 packed
+     *                        candidate records, then the depth
+     * @param arrivalsByDepth forward steps that reached depth {@link #DEEP_STATS_MIN} + i, for i = 0..7
+     */
+    public record DeepCapture(int minDepth, int arrivals, int captured, int[] flat, long[] arrivalsByDepth) {
+        public int depthOf(int i) {
+            return flat[i * DEEP_STRIDE + 256];
+        }
+
+        public int[] boardOf(int i) {
+            return Arrays.copyOfRange(flat, i * DEEP_STRIDE, i * DEEP_STRIDE + 256);
+        }
+
+        /** Forward steps that reached {@code depth} or deeper (256 counts every deeper step too). */
+        public long arrivalsAtOrAbove(int depth) {
+            long sum = 0;
+            for (int d = Math.max(depth, DEEP_STATS_MIN); d < DEEP_STATS_MIN + DEEP_STATS_SLOTS; d++) {
+                sum += arrivalsByDepth[d - DEEP_STATS_MIN];
+            }
+            return sum;
+        }
+    }
+
+    /**
+     * Turns deep-board capture on ({@code minDepth > 0}) or off (0) for the following launches.
+     * {@code capacity} is how many boards one launch may store, at most {@link #MAX_DEEP_CAPACITY};
+     * beyond it arrivals are counted but not kept, so the caller should raise {@code minDepth}.
+     */
+    public void configureDeepCapture(int minDepth, int capacity) {
+        if (minDepth < 0 || (minDepth > 0 && minDepth < DEEP_STATS_MIN)) {
+            throw new IllegalArgumentException("minDepth must be 0 (off) or at least " + DEEP_STATS_MIN + ", was " + minDepth);
+        }
+        if (capacity < 1 || capacity > MAX_DEEP_CAPACITY) {
+            throw new IllegalArgumentException("capacity must be 1.." + MAX_DEEP_CAPACITY + ", was " + capacity);
+        }
+        this.deepMinDepth = minDepth;
+        this.deepCapacity = capacity;
+    }
+
+    /** The deep-board buffer of the most recent {@link #runBlackwoodDfs}, or null when capture was off. */
+    public DeepCapture lastDeepCapture() {
+        return lastDeepCapture;
+    }
+
+    /**
+     * Launches one batch: {@code numThreads} threads, each advancing its own persistent Blackwood
+     * attempt by up to {@code stepBudget} nodes. A thread that has no attempt in progress (first
+     * launch, after {@link #resetEpoch()}, exhaustion, a solve, or the attempt node cap) starts a
+     * fresh one; otherwise it resumes where the previous launch left off.
+     * {@code bestBoardOut} (at least 256 ints) is only overwritten if
      * this launch found a new high score or a genuine full solve -- same out-parameter convention
      * as {@code GpuEngine.runDeepDfs}, so check {@code newHighScore > currentHighScore} or
      * {@code solved} before trusting its contents.
@@ -387,11 +425,27 @@ public class BlackwoodGpuEngine {
         if (numThreads > MAX_THREADS) {
             throw new IllegalArgumentException("numThreads " + numThreads + " exceeds MAX_THREADS=" + MAX_THREADS);
         }
+        if (numThreads < 1) {
+            throw new IllegalArgumentException("numThreads must be >= 1, was " + numThreads);
+        }
+        if (bestBoardOut.length < 256) {
+            // The device-to-host copy below writes 256 ints regardless of the array's real length.
+            throw new IllegalArgumentException("bestBoardOut must hold 256 ints, was " + bestBoardOut.length);
+        }
+        if (payloadStride == 0) {
+            throw new IllegalStateException("uploadTables must be called before runBlackwoodDfs");
+        }
 
         cuMemcpyHtoD(d_gpuHighScore, Pointer.to(new int[]{currentHighScore}), Sizeof.INT);
         cuMemcpyHtoD(d_solvedFlag, Pointer.to(new int[]{0}), Sizeof.INT);
         cuMemcpyHtoD(d_totalNodes, Pointer.to(new long[]{0L}), Sizeof.LONG);
         cuMemcpyHtoD(d_threadDepths, Pointer.to(new int[numThreads]), (long) numThreads * Sizeof.INT);
+        final int deepMin = deepMinDepth;
+        final int deepCap = deepCapacity;
+        if (deepMin > 0) {
+            cuMemcpyHtoD(d_deepCount, Pointer.to(new int[]{0}), Sizeof.INT);
+            cuMemcpyHtoD(d_deepArrivals, Pointer.to(new long[DEEP_STATS_SLOTS]), (long) DEEP_STATS_SLOTS * Sizeof.LONG);
+        }
 
         Pointer[] params = {
                 Pointer.to(d_payload),
@@ -420,12 +474,21 @@ public class BlackwoodGpuEngine {
                 Pointer.to(d_persistBestBoard),
                 Pointer.to(d_persistBestPiecesPlaced),
                 Pointer.to(d_needsInit),
-                Pointer.to(d_seedBoards),
-                Pointer.to(d_seedDepths),
-                Pointer.to(new int[]{numSeeds}),
-                Pointer.to(new int[]{maxRetreat}),
-                Pointer.to(new int[]{freshFractionPercent}),
-                Pointer.to(d_seedShortfalls)
+                // The kernel can still resume attempts from saved boards, but this engine gives it none and has no way to: no boards, no
+                // depths, 0 seeds, no pull-back, no fresh share, no counter. Every attempt starts from a random corner (decided 2026-12-04).
+                Pointer.to(new long[]{0L}),
+                Pointer.to(new long[]{0L}),
+                Pointer.to(new int[]{0}),
+                Pointer.to(new int[]{0}),
+                Pointer.to(new int[]{0}),
+                Pointer.to(new long[]{0L}),
+                Pointer.to(d_deepBoards),
+                Pointer.to(d_deepCount),
+                Pointer.to(new int[]{deepMin}),
+                Pointer.to(new int[]{deepCap}),
+                Pointer.to(d_deepArrivals),
+                Pointer.to(d_persistAttemptNodeCount),
+                Pointer.to(new long[]{attemptNodeCap})
         };
         if (profilingEnabled) {
             // The instrumented kernel's one extra trailing parameter -- see the .cu's #ifdef block.
@@ -455,6 +518,21 @@ public class BlackwoodGpuEngine {
         }
         if (solved[0] == 1) {
             cuMemcpyDtoH(Pointer.to(bestBoardOut), d_solution, 256L * Sizeof.INT);
+        }
+
+        if (deepMin > 0) {
+            int[] count = new int[1];
+            long[] byDepth = new long[DEEP_STATS_SLOTS];
+            cuMemcpyDtoH(Pointer.to(count), d_deepCount, Sizeof.INT);
+            cuMemcpyDtoH(Pointer.to(byDepth), d_deepArrivals, (long) DEEP_STATS_SLOTS * Sizeof.LONG);
+            int captured = Math.min(count[0], deepCap);
+            int[] flat = new int[captured * DEEP_STRIDE];
+            if (captured > 0) {
+                cuMemcpyDtoH(Pointer.to(flat), d_deepBoards, (long) captured * DEEP_STRIDE * Sizeof.INT);
+            }
+            lastDeepCapture = new DeepCapture(deepMin, count[0], captured, flat, byDepth);
+        } else {
+            lastDeepCapture = null;
         }
 
         return new GpuResult(resultHighScore[0], solved[0] == 1, totalNodes[0], threadDepths);

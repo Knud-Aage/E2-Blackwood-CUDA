@@ -5,7 +5,6 @@ import dk.puzzle.io.drive.DriveUploader;
 import dk.puzzle.gpu.BlackwoodGpuEngine;
 import dk.puzzle.model.PieceInventory;
 import dk.puzzle.tools.HoleSolver;
-import dk.puzzle.util.PieceUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -13,9 +12,15 @@ import java.io.IOException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -46,38 +51,26 @@ public class BlackwoodGpuRunner {
     // warning below, added after exactly that happened.
     private static final boolean NUM_THREADS_EXPLICIT = isEnvSet("ETERNITY_GPU_NUM_THREADS");
     private static final long INITIAL_STEP_BUDGET = 1_000_000L;
-    private static final long MIN_STEP_BUDGET = 1_000L;
+    // The budget is never halved below this. ETERNITY_GPU_MIN_STEP_BUDGET (2026-11-21): at 250,000 a launch takes about 4.7 s,
+    // above the 4 s needed to double again, so after a restart the budget sat at 250,000 for about 45 min at ~5% fewer nodes/s.
+    private static final long MIN_STEP_BUDGET = Math.max(1_000L, parseLongEnv("ETERNITY_GPU_MIN_STEP_BUDGET", 1_000L));
     private static final long FAST_LAUNCH_MILLIS = 4_000L;  // below this, double the budget next launch
     private static final long SLOW_LAUNCH_MILLIS = 10_000L; // above this, halve it
-    private static final long EPOCH_LAUNCHES = 20_000;
+    private static final long DEFAULT_EPOCH_LAUNCHES = 20_000L;
+    // Launches between two epoch boundaries (tables re-randomised, all thread state reset). ETERNITY_GPU_EPOCH_LAUNCHES overrides
+    // the default so shorter epochs can be tried without a rebuild.
+    private static final long EPOCH_LAUNCHES = validEpochLaunches(parseLongEnv("ETERNITY_GPU_EPOCH_LAUNCHES", DEFAULT_EPOCH_LAUNCHES));
      private static final int NUM_TABLE_VARIANTS = parseIntEnv("ETERNITY_GPU_TABLE_VARIANTS", 16);
-    private static final int MIN_SEED_DEPTH = 245;
-    private static final int MAX_SEEDS = 256;
-    // How far back from a seed's tip a thread may randomly pull before resuming. Needed for
-    // diversity (candidate order is global, so same board + same depth = duplicated work), and it
-    // also lets threads explore alternatives that branch off well below the tip.
-    //
-    // The kernel draws this UNIFORMLY in [0, MAX_RETREAT] (see startNewAttempt), so the mean pull-back
-    // is half the value: at 100, a thread resuming a depth-250 seed typically restarts around depth
-    // 200, inheriting ~200 of 250 pieces and re-searching only the tail. That is local search around
-    // a board already known, which buys little if good boards are isolated peaks rather than
-    // clustered -- consistent with Blackwood's own account that 470 was luck rather than the product
-    // of systematic optimisation. Roughly half the draws do land below depth 201, where breaks are
-    // still forbidden, so the conflict-free zone is not entirely frozen; the first ~150 pieces are
-    // inherited essentially always though.
-    //
-    private static final int MAX_RETREAT = parseIntEnv("ETERNITY_GPU_MAX_RETREAT", 100);
-    private static final int FRESH_FRACTION_PERCENT =
-            parseIntEnv("ETERNITY_GPU_FRESH_FRACTION", 40);
-    // Candidates to score before ranking. Scoring runs HoleSolver once per board (~1s each), and
-    // only at an epoch boundary, so this bounds a startup cost rather than a per-launch one.
-    private static final int MAX_SEED_CANDIDATES = 120;
-    private static final boolean SEEDING_ENABLED =
-            "true".equalsIgnoreCase(System.getenv("ETERNITY_GPU_SEEDING"));
-    private static final boolean SEED_SAMPLING_ENABLED =
-            !"false".equalsIgnoreCase(System.getenv("ETERNITY_GPU_SEED_SAMPLING"));
     private static final boolean SHARED_CACHE_ENABLED =
             !"false".equalsIgnoreCase(System.getenv("ETERNITY_GPU_SHARED_CACHE"));
+    // The run resumes its high score from the deepest save in the save folder. Saves from before the GPU job went single-break (2026-10-25
+    // 22:57:31, local time) were found by the double-break search, which places one more piece than a single-break search reaches (no
+    // single-break launch has been deeper than 252, the folder holds a double-break 256), so a single-break run does not count them.
+    // ETERNITY_GPU_HIGHSCORE_SINCE overrides the start (an ISO date or date-time in local time; "none" counts every save); a double-break
+    // run counts every save.
+    private static final String SINGLE_BREAK_SINCE = "2026-10-25T22:57:31";
+    private static final Instant HIGH_SCORE_SINCE =
+            highScoreSince(System.getenv("ETERNITY_GPU_HIGHSCORE_SINCE"), BwUtil.DOUBLE_BREAK_ENABLED);
 
     private static int parseIntEnv(String name, int defaultValue) {
         String v = System.getenv(name);
@@ -90,8 +83,30 @@ public class BlackwoodGpuRunner {
         }
     }
 
+    private static long parseLongEnv(String name, long defaultValue) {
+        String v = System.getenv(name);
+        if (v == null || v.isBlank()) return defaultValue;
+        try {
+            return Long.parseLong(v.trim());
+        } catch (NumberFormatException e) {
+            System.err.println("Ignoring invalid " + name + "=" + v + ", using default " + defaultValue);
+            return defaultValue;
+        }
+    }
+
+    // The boundary test in main() is `launchCounter % EPOCH_LAUNCHES == 0`. Zero would throw an ArithmeticException on the very first
+    // launch (and the supervisor would restart the crashing JVM every 30 s) and a negative value is meaningless, so both fall back.
+    static long validEpochLaunches(long requested) {
+        if (requested >= 1) return requested;
+        System.err.println("Ignoring invalid ETERNITY_GPU_EPOCH_LAUNCHES=" + requested + ", using default " + DEFAULT_EPOCH_LAUNCHES);
+        return DEFAULT_EPOCH_LAUNCHES;
+    }
+
+    // 2026-10-20: 12 -> 13 without hints. With an 11 on disk the window "within 1 of the best" shrinks to 12 and the cleanup
+    // would delete every 13; every board of 13 conflicts or fewer is now kept permanently. Mirror any change in
+    // BlackwoodSolver.java (both repos) and Util.cs.
     private static int alwaysSaveAtOrBelow() {
-        return parseIntEnv("ETERNITY_SAVE_FLOOR", BlackwoodSolver.NON_CENTER_HINTS_ENABLED ? 18 : 12);
+        return parseIntEnv("ETERNITY_SAVE_FLOOR", BlackwoodSolver.NON_CENTER_HINTS_ENABLED ? 18 : 13);
     }
 
     private static boolean isEnvSet(String name) {
@@ -99,19 +114,70 @@ public class BlackwoodGpuRunner {
         return v != null && !v.isBlank();
     }
 
-    // Trials for HoleSolver's completion pass when scoring a candidate save (see trySave).
-    // Matches the C# solver's own established choice (Util.cs's TryLabelWithConflictCount) rather
-    // than HoleSolver's much heavier 200,000-trial CLI default -- this runs in the same thread as
-    // the main launch loop, only on the (already rare) event of a new per-run depth record, but
-    // still shouldn't stall launches for longer than that cadence tolerates.
+    // Trials for HoleSolver's completion pass when scoring a candidate save. Matches the C#
+    // solver's own established choice (Util.cs's TryLabelWithConflictCount) rather than
+    // HoleSolver's much heavier 200,000-trial CLI default.
     private static final int SCORING_TRIALS = 5000;
     private static final int HARVEST_INTERVAL = 300;
-    private static final int HARVEST_SAMPLE = 100;
-    private static final int HARVEST_MIN_DEPTH = 239;
-    /** Boards already scored, so a stable population isn't re-scored every harvest. */
-    private static final Set<String> harvestedFingerprints = new HashSet<>();
+    // Each harvest scores the HARVEST_SAMPLE deepest new boards, deepest first, on a background thread
+    // (HarvestScorer) while the GPU keeps running, plus any further new board at EXTRA_MIN_DEPTH or deeper.
+    // Zero means no limit: everything down to SCORING_MIN_DEPTH, which is thousands of boards per harvest.
+    private static final int HARVEST_SAMPLE = parseIntEnv("ETERNITY_GPU_HARVEST_SAMPLE", 20);
+    // Depth-250 boards are most of what gets scored, yet only about 1 in 100 completes to 14 conflicts or fewer
+    // (3.6% at 251, 15% at 252). Even so, 9 of the 16 distinct 12-conflict boards found by Sep 2026 first appeared
+    // at depth 248-250, so a cut at 251 would have thrown away most of the best results. The default therefore
+    // equals SCORING_MIN_DEPTH: every new board at 248 or deeper is scored. The scoring queue has 20,000 slots
+    // (SCORING_QUEUE_CAPACITY) and has never dropped a board for lack of room, so the cost is queue lag, not lost
+    // boards: a harvest queues a few hundred boards in steady state (a few thousand for the first harvests after a
+    // restart from a checkpoint) and the scorer gets through about 100 boards a minute. Raise
+    // ETERNITY_GPU_EXTRA_MIN_DEPTH to trade coverage for less scoring work.
+    private static final int EXTRA_MIN_DEPTH = parseIntEnv("ETERNITY_GPU_EXTRA_MIN_DEPTH", 248);
+    // Never scored below this depth: roughly one board in a thousand completes to 14 conflicts or fewer
+    // at 248, and shallower than that almost none.
+    private static final int SCORING_MIN_DEPTH = parseIntEnv("ETERNITY_GPU_SCORE_MIN_DEPTH", 248);
+    // Boards waiting for a scoring turn (about 1 KB each); beyond this the shallowest are dropped.
+    private static final int SCORING_QUEUE_CAPACITY = parseIntEnv("ETERNITY_GPU_SCORE_QUEUE", 20_000);
+    private static final int SCORING_REPORT_EVERY = 100;
+    // Every scored board gets a log line with its Bucas link (about 1.4 KB each, thousands an hour).
+    // Boards ending above this many conflicts are left out of the log and only counted in the summary
+    // lines; every scored board goes into SCORED_BOARDS_LOG either way.
+    private static final int BOARD_LOG_MAX_CONFLICTS = parseIntEnv("ETERNITY_GPU_BOARD_LOG_MAX_CONFLICTS", 99);
+    private static final Path SCORED_BOARDS_LOG = Path.of("logs", "gpu_scored_boards.tsv");
+    // Deep-board intake (see DeepIntake). The kernel counts every forward step that reaches depth 249 or more
+    // and hands back the boards at DEEP_CAPTURE_MIN_DEPTH or deeper, most of which no thread keeps as its record.
+    // They are only counted and de-duplicated by default; writing a depth (say 252) into DEEP_SCORE_FILE makes the
+    // boards at that depth or deeper get scored too, and deleting the file stops it, with no restart. A depth of 0 in the
+    // environment variable turns the whole thing off.
+    private static final int DEEP_CAPTURE_MIN_DEPTH = parseIntEnv("ETERNITY_GPU_DEEP_MIN_DEPTH", 250);
+    // Forces a thread to abandon its current attempt (same restart as genuine exhaustion) once it has spent
+    // more than this many nodes on it, however many launches that took. 0 (default) is off -- an attempt only
+    // ever ends on exhaustion or a solved board. Experimental: see DeepIntake's finding that new distinct
+    // first-236-cell prefixes appear only at the shallowest captured depth, never deeper, no matter how long a
+    // run goes on -- the theory here is that a very long-lived attempt keeps revisiting the same territory
+    // rather than finding new deep boards, and forcing a fresh random start periodically might change that.
+    private static final long ATTEMPT_NODE_CAP = parseLongEnv("ETERNITY_GPU_ATTEMPT_NODE_CAP", 0L);
+    private static final int DEEP_CAPTURE_CAPACITY = parseIntEnv("ETERNITY_GPU_DEEP_CAPACITY", 2048);
+    private static final int DEEP_REPORT_LAUNCHES = parseIntEnv("ETERNITY_GPU_DEEP_REPORT_LAUNCHES", 100);
+    private static final int DEEP_PREFIX_MEMORY_CAP = 2_000_000;
+    private static final Path DEEP_SCORE_FILE = Path.of("logs", "deep_score.txt");
+    // This runner never seeds: every attempt starts from a random corner, also right after a restart (decided 2026-12-04). Seeded runs gave less
+    // than half the boards of 14 conflicts or fewer per node (see README). The checkpoint below is therefore only ever written, never read back:
+    // it is a look at the deepest boards in flight, and its log line tells the restart scripts when a harvest has been taken.
+    private static final String CHECKPOINT_DIR_NAME = "checkpoint";
+    private static final int CHECKPOINT_SAMPLE = 50;
+    private static final int CHECKPOINT_MIN_DEPTH = 245;
     private static final int HARVEST_MEMORY_CAP = 200_000;
-    private static final Set<String> seedFingerprints = new HashSet<>();
+    /** Works out which of the population's boards are new since the last harvest. */
+    private static final HarvestSelector harvestSelector =
+            new HarvestSelector(SCORING_MIN_DEPTH, HARVEST_MEMORY_CAP, BlackwoodGpuRunner::fingerprintOf, Set.of());
+    /** Feeds the scoring thread; set once in main before the first launch. */
+    private static HarvestScorer harvestScorer;
+    /** Created with the first candidate tables, which is when the fill order becomes known. */
+    private static DeepIntake deepIntake;
+    // Only the scoring thread touches these (see scoreHarvested).
+    private static final List<Integer> reportedConflicts = new ArrayList<>();
+    private static int reportedShallowest = Integer.MAX_VALUE;
+    private static int reportedDeepest = 0;
     private static final Set<String> savedCompletedBoards = new HashSet<>();
     /** One hex SHA-256 per line, appended as boards are saved. */
     private static final String SAVED_BOARDS_INDEX = ".saved_completed_boards";
@@ -133,16 +199,26 @@ public class BlackwoodGpuRunner {
         // PieceInventory, needed to run its actual completion logic in-process below.
         PieceInventory inventory = new PieceInventory(PieceLoader.loadPieces());
 
+        harvestScorer = new HarvestScorer(
+                (depth, board) -> scoreHarvested(depth, board, pieceByNumber, inventory, outputDir),
+                SCORING_QUEUE_CAPACITY, "harvest-scorer");
+        harvestScorer.start();
+        logger.info("Each harvest scores the {} deepest new boards (plus any further board at depth {} or deeper, never below depth {}) on a background thread, deepest first (queue capacity {})",
+                HARVEST_SAMPLE, EXTRA_MIN_DEPTH, SCORING_MIN_DEPTH, SCORING_QUEUE_CAPACITY);
+
         BlackwoodGpuEngine engine = new BlackwoodGpuEngine();
         engine.setSharedCacheEnabled(SHARED_CACHE_ENABLED);
+        engine.configureAttemptNodeCap(ATTEMPT_NODE_CAP);
         long launchCounter = 0;
         int currentHighScore = scanExistingHighScore(outputDir);
-        long stepBudget = INITIAL_STEP_BUDGET;
+        long stepBudget = Math.max(MIN_STEP_BUDGET, INITIAL_STEP_BUDGET);
         loadSavedBoardIndex(outputDir);
 
-        logger.info("BlackwoodGpuRunner starting. numThreads={}, initialStepBudget={}, saveThreshold={}, epochLaunches={}, tableVariants={}, resumedHighScore={}, seedingEnabled={}, sharedCacheEnabled={}, nonCenterHintsEnabled={}, breakIndexesAllowed={}",
-                NUM_THREADS, INITIAL_STEP_BUDGET, SAVE_THRESHOLD, EPOCH_LAUNCHES, NUM_TABLE_VARIANTS, currentHighScore, SEEDING_ENABLED, SHARED_CACHE_ENABLED,
-                BlackwoodSolver.NON_CENTER_HINTS_ENABLED, java.util.Arrays.toString(BwUtil.BREAK_INDEXES_ALLOWED));
+        logger.info("BlackwoodGpuRunner starting. numThreads={}, initialStepBudget={}, minStepBudget={}, saveThreshold={}, epochLaunches={}, tableVariants={}, resumedHighScore={}, seedingEnabled={}, sharedCacheEnabled={}, nonCenterHintsEnabled={}, breakIndexesAllowed={}, attemptNodeCap={}, highScoreSince={}",
+                NUM_THREADS, stepBudget, MIN_STEP_BUDGET, SAVE_THRESHOLD, EPOCH_LAUNCHES, NUM_TABLE_VARIANTS, currentHighScore, false, SHARED_CACHE_ENABLED,
+                BlackwoodSolver.NON_CENTER_HINTS_ENABLED, java.util.Arrays.toString(BwUtil.BREAK_INDEXES_ALLOWED),
+                ATTEMPT_NODE_CAP > 0 ? ATTEMPT_NODE_CAP : "off",
+                HIGH_SCORE_SINCE == null ? "all saves" : LocalDateTime.ofInstant(HIGH_SCORE_SINCE, ZoneId.systemDefault()));
         if (!NUM_THREADS_EXPLICIT) {
             logger.warn("ETERNITY_GPU_NUM_THREADS is not set -- running with the conservative code "
                     + "default of {} threads, not the production-tuned 16384 (see README). Launch via "
@@ -150,21 +226,27 @@ public class BlackwoodGpuRunner {
                     NUM_THREADS_DEFAULT);
         }
 
+        int[] lastThreadDepths = null; // set after every launch; used to harvest right before a reset wipes it
+
         while (true) {
             if (launchCounter % EPOCH_LAUNCHES == 0) {
                 solver.prepare();
                 BwGpuTables.MultiVariantTableSet tables = BwGpuTables.buildVariants(solver, NUM_TABLE_VARIANTS);
                 engine.uploadTables(tables);
-                if (SEEDING_ENABLED) {
-                    // Reload seeds at each epoch: boards saved since the last boundary (including
-                    // this run's own new records) become seeds for the next one.
-                    loadSeeds(engine, tables.stepBoardIdx(), outputDir, inventory);
-                } else {
-                    engine.uploadSeeds(List.of(), new int[0], 0, 0);
+                if (deepIntake == null && DEEP_CAPTURE_MIN_DEPTH > 0) {
+                    deepIntake = new DeepIntake(tables.stepBoardIdx(), DEEP_PREFIX_MEMORY_CAP, DEEP_SCORE_FILE);
+                    engine.configureDeepCapture(DEEP_CAPTURE_MIN_DEPTH, DEEP_CAPTURE_CAPACITY);
+                    logger.info("Deep-board intake on: forward steps reaching depth {}+ are counted, boards at depth {}+ are stored (up to {} per launch); scoring is off until {} holds a depth",
+                            BlackwoodGpuEngine.DEEP_STATS_MIN, DEEP_CAPTURE_MIN_DEPTH, DEEP_CAPTURE_CAPACITY, DEEP_SCORE_FILE);
                 }
-                engine.resetEpoch();
-                logger.info("Epoch boundary at launch {}: tables refreshed, {} seed board(s) active, all thread state reset",
-                        launchCounter, engine.getNumSeeds());
+                if (lastThreadDepths != null) {
+                    // Queue what the outgoing population holds before the reset erases it; the
+                    // last regular harvest is up to HARVEST_INTERVAL launches old.
+                    harvestPopulation(engine, lastThreadDepths);
+                    writeCheckpoint(engine, lastThreadDepths, pieceByNumber, outputDir);
+                }
+                engine.resetEpoch(); // every thread starts again from a random corner; the engine cannot be given seeds
+                logger.info("Epoch boundary at launch {}: tables refreshed, 0 seed board(s) active, all thread state reset", launchCounter);
             }
 
             long seedBase = System.nanoTime() ^ (launchCounter++ * 0x9E3779B97F4A7C15L);
@@ -174,20 +256,18 @@ public class BlackwoodGpuRunner {
             BlackwoodGpuEngine.GpuResult result =
                     engine.runBlackwoodDfs(seedBase, stepBudget, NUM_THREADS, currentHighScore, bestBoardOut);
             long launchMillis = (System.nanoTime() - launchStartNanos) / 1_000_000L;
+            lastThreadDepths = result.threadDepths();
 
             // Population depth stats: runBlackwoodDfs has always returned per-thread depths and
             // this loop always discarded them. They are the direct read-out of whether threads are
             // accumulating sustained depth or being repeatedly knocked back to shallow water --
             // exactly the signal that showed the old 60-launch epoch was halving mean depth.
-            // Replay shortfalls are the health check on the seed pool: a seed that isn't reachable
-            // through the current candidate tables (wrong piece numbering, incompatible break
-            // schedule) silently resumes shallower than intended, which would otherwise look like
-            // seeding simply not helping.
-            int shortfalls = engine.getNumSeeds() > 0 ? engine.readAndResetSeedShortfalls() : 0;
-            logger.info("Launch {}: {} threads, stepBudget={}, {} ms, nodesTaken={}, newHighScore={}, solved={}, depth[{}], seedShortfalls={}",
+            logger.info("Launch {}: {} threads, stepBudget={}, {} ms, nodesTaken={}, newHighScore={}, solved={}, depth[{}]",
                     launchCounter, NUM_THREADS, stepBudget, launchMillis,
                     result.nodesTaken(), result.newHighScore(), result.solved(),
-                    describeDepths(result.threadDepths()), shortfalls);
+                    describeDepths(result.threadDepths()));
+
+            if (deepIntake != null) handleDeepCapture(engine.lastDeepCapture(), result.nodesTaken());
 
             if (result.newHighScore() > currentHighScore || result.solved()) {
                 currentHighScore = result.newHighScore();
@@ -196,10 +276,11 @@ public class BlackwoodGpuRunner {
                 }
             }
 
-            // Depth records are rare once seeded (the pool's own depth is already the ceiling), so
-            // this -- not the branch above -- is what actually finds good boards on a seeded run.
+            // Depth records are rare once the run is warm, so this -- not the branch above -- is what
+            // actually finds good boards.
             if (launchCounter % HARVEST_INTERVAL == 0) {
-                harvestPopulation(engine, result.threadDepths(), pieceByNumber, inventory, outputDir);
+                harvestPopulation(engine, result.threadDepths());
+                writeCheckpoint(engine, result.threadDepths(), pieceByNumber, outputDir);
             }
 
             if (launchMillis < FAST_LAUNCH_MILLIS) {
@@ -210,13 +291,7 @@ public class BlackwoodGpuRunner {
         }
     }
 
-    /**
-     * Gathers the deepest boards this project has saved -- from this runner, the CPU Java port, and
-     * the C# solver -- and hands them to the GPU as resume points. All three write the same grid
-     * format (see {@link BwSeedLoader}). Failure here is never fatal: with no seeds the kernel just
-     * starts from random corners as it always did.
-     */
-    private static String sha256Hex(String s) {
+    static String sha256Hex(String s) {
         try {
             byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
                     .digest(s.getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -263,55 +338,44 @@ public class BlackwoodGpuRunner {
         }
     }
 
-    private static void loadSeeds(BlackwoodGpuEngine engine, int[] stepBoardIdx, Path gpuOutputDir,
-                                  PieceInventory inventory) {
+    /**
+     * Writes the deepest in-flight (not yet completed) thread boards to fixed slot0..slot(N-1) files,
+     * overwritten in place each time. Nothing in this program reads them back (see CHECKPOINT_DIR_NAME).
+     */
+    private static void writeCheckpoint(BlackwoodGpuEngine engine, int[] threadDepths,
+                                        BwPiece[] pieceByNumber, Path outputDir) {
         try {
-            Path home = Path.of(System.getProperty("user.home"));
-            List<Path> dirs = List.of(
-                    gpuOutputDir,
-                    home.resolve("EternitySolutions_CSharpCPU"),
-                    home.resolve("EternitySolutions_JavaCPU"));
+            int numThreads = threadDepths.length;
+            int[] allBoards = engine.readThreadBestBoards(numThreads);
 
-            List<BwSeedLoader.Seed> candidates = BwSeedLoader.load(dirs, MIN_SEED_DEPTH,
-                    MAX_SEED_CANDIDATES, stepBoardIdx,
-                    SEED_SAMPLING_ENABLED ? new java.util.Random() : null);
-            if (candidates.isEmpty()) {
-                logger.info("No seed boards at depth >= {} found; threads will start from random corners", MIN_SEED_DEPTH);
-                engine.uploadSeeds(List.of(), new int[0], 0, 0);
-                return;
+            Integer[] order = new Integer[numThreads];
+            for (int i = 0; i < numThreads; i++) order[i] = i;
+            java.util.Arrays.sort(order, (a, b) -> Integer.compare(threadDepths[b], threadDepths[a]));
+
+            Path dir = outputDir.resolve(CHECKPOINT_DIR_NAME);
+            Files.createDirectories(dir);
+            int written = 0;
+            for (int idx = 0; idx < order.length && written < CHECKPOINT_SAMPLE; idx++) {
+                int t = order[idx];
+                if (threadDepths[t] < CHECKPOINT_MIN_DEPTH) break; // sorted deepest-first; nothing deeper remains
+                int[] board = java.util.Arrays.copyOfRange(allBoards, t * 256, (t + 1) * 256);
+                BwRotatedPiece[] rotatedBoard = new BwRotatedPiece[256];
+                for (int i = 0; i < 256; i++) {
+                    rotatedBoard[i] = (board[i] == -1) ? BwRotatedPiece.EMPTY : BwGpuTables.unpack(board[i]);
+                }
+                String boardString = BwUtil.buildBoardString(rotatedBoard, pieceByNumber);
+                Files.writeString(dir.resolve("slot" + written + ".txt"), boardString);
+                written++;
             }
-
-            // Rank by what each board actually completes to, not by depth -- see BwSeedLoader.
-            List<BwSeedLoader.Seed> seeds =
-                    BwSeedLoader.rankByConflicts(candidates, inventory, SCORING_TRIALS, MAX_SEEDS);
-
-            List<int[]> encoded = new ArrayList<>(seeds.size());
-            int[] depths = new int[seeds.size()];
-            seedFingerprints.clear();
-            for (int i = 0; i < seeds.size(); i++) {
-                BwSeedLoader.Seed seed = seeds.get(i);
-                encoded.add(seed.stepEncoded());
-                depths[i] = seed.depth();
-                seedFingerprints.add(fingerprintOfSeed(seed, stepBoardIdx));
+            for (int i = written; i < CHECKPOINT_SAMPLE; i++) {
+                Files.deleteIfExists(dir.resolve("slot" + i + ".txt"));
             }
-            engine.uploadSeeds(encoded, depths, MAX_RETREAT, FRESH_FRACTION_PERCENT);
-
-            BwSeedLoader.Seed best = seeds.get(0);
-            BwSeedLoader.Seed worst = seeds.get(seeds.size() - 1);
-            int shallowestSeed = seeds.stream().mapToInt(BwSeedLoader.Seed::depth).min().orElse(-1);
-            int deepestSeed = seeds.stream().mapToInt(BwSeedLoader.Seed::depth).max().orElse(-1);
-            logger.info("Seeding from {} of {} candidate board(s): conflicts {}..{}, depth {}..{}, best is {} pieces -> {} conflicts ({}). sampling={}, maxRetreat={}, freshFraction={}%",
-                    seeds.size(), candidates.size(), best.conflicts(), worst.conflicts(),
-                    shallowestSeed, deepestSeed,
-                    best.depth(), best.conflicts(), best.source().getFileName(),
-                    SEED_SAMPLING_ENABLED, MAX_RETREAT, FRESH_FRACTION_PERCENT);
+            if (written > 0) {
+                logger.info("Checkpoint: saved {} in-flight board(s) (deepest {})",
+                        written, threadDepths[order[0]]);
+            }
         } catch (Exception e) {
-            logger.warn("Seed loading failed; continuing without seeds", e);
-            try {
-                engine.uploadSeeds(List.of(), new int[0], 0, 0);
-            } catch (Exception ignored) {
-                // already unseeded
-            }
+            logger.warn("Checkpoint write failed; the search is not affected", e);
         }
     }
 
@@ -351,20 +415,27 @@ public class BlackwoodGpuRunner {
     private static final Pattern LEGACY_NAME = Pattern.compile("^(\\d+)_[0-9a-fA-F-]+_\\d+\\.txt$");
 
     static int scanExistingHighScore(Path outputDir) {
+        return scanExistingHighScore(outputDir, HIGH_SCORE_SINCE);
+    }
+
+    /** The deepest depth in the save names, counting only files last written at or after {@code since} (null = every file). */
+    static int scanExistingHighScore(Path outputDir, Instant since) {
         if (!Files.isDirectory(outputDir)) return 0;
         int max = 0;
         try (DirectoryStream<Path> stream = Files.newDirectoryStream(outputDir)) {
             for (Path p : stream) {
                 String name = p.getFileName().toString();
+                int depth;
                 Matcher labelled = LABELLED_NAME.matcher(name);
+                Matcher legacy = LEGACY_NAME.matcher(name);
                 if (labelled.matches()) {
-                    max = Math.max(max, Integer.parseInt(labelled.group(2)));
+                    depth = Integer.parseInt(labelled.group(2));
+                } else if (legacy.matches()) {
+                    depth = Integer.parseInt(legacy.group(1));
+                } else {
                     continue;
                 }
-                Matcher legacy = LEGACY_NAME.matcher(name);
-                if (legacy.matches()) {
-                    max = Math.max(max, Integer.parseInt(legacy.group(1)));
-                }
+                if (depth > max && writtenSince(p, since)) max = depth;
             }
         } catch (IOException e) {
             logger.warn("Could not scan {} for existing saves, starting currentHighScore from 0", outputDir, e);
@@ -373,48 +444,70 @@ public class BlackwoodGpuRunner {
         return max;
     }
 
-    private static void harvestPopulation(BlackwoodGpuEngine engine, int[] threadDepths,
-                                          BwPiece[] pieceByNumber, PieceInventory inventory, Path outputDir) {
+    private static boolean writtenSince(Path file, Instant since) {
+        if (since == null) return true;
         try {
-            int numThreads = threadDepths.length;
-            int[] allBoards = engine.readThreadBestBoards(numThreads);
+            return !Files.getLastModifiedTime(file).toInstant().isBefore(since);
+        } catch (IOException e) {
+            return false; // gone or unreadable: not a save to resume from
+        }
+    }
 
-            // Deepest first: a deeper board leaves fewer holes for completion to guess at, so it is
-            // the better use of a bounded scoring budget.
-            Integer[] order = new Integer[numThreads];
-            for (int i = 0; i < numThreads; i++) order[i] = i;
-            java.util.Arrays.sort(order, (a, b) -> Integer.compare(threadDepths[b], threadDepths[a]));
-
-            if (harvestedFingerprints.size() > HARVEST_MEMORY_CAP) harvestedFingerprints.clear();
-
-            int scored = 0;
-            int skippedSeeds = 0;
-            // Conflict counts of everything scored this harvest. The per-board lines already carry
-            // these, but they're spread across up to HARVEST_SAMPLE lines buried between launch
-            // lines -- this rolls them into one number so "what quality is the population actually
-            // producing right now" is readable at a glance, without grepping.
-            List<Integer> harvestConflicts = new ArrayList<>();
-            for (int idx = 0; idx < numThreads && scored < HARVEST_SAMPLE; idx++) {
-                int t = order[idx];
-                if (threadDepths[t] < HARVEST_MIN_DEPTH) break; // sorted, so nothing deeper remains
-                int[] board = java.util.Arrays.copyOfRange(allBoards, t * 256, (t + 1) * 256);
-                String fp = fingerprintOf(board);
-                if (seedFingerprints.contains(fp)) { skippedSeeds++; continue; } // a seed handed back, not a find
-                if (!harvestedFingerprints.add(fp)) continue;
-                int conflicts = evaluateAndMaybeSave(board, threadDepths[t], pieceByNumber, inventory, outputDir, false);
-                if (conflicts >= 0) harvestConflicts.add(conflicts);
-                scored++;
+    /**
+     * The earliest save time that counts towards the resumed high score, or null when every save counts. A setting wins ("none" = every
+     * save, an unreadable one is reported and ignored); without one a single-break run ignores the saves from before the switch to
+     * single-break and a double-break run counts them all.
+     */
+    static Instant highScoreSince(String setting, boolean doubleBreak) {
+        if (setting != null && !setting.isBlank()) {
+            String v = setting.trim();
+            if (v.equalsIgnoreCase("none")) return null;
+            try {
+                LocalDateTime t = v.contains("T") ? LocalDateTime.parse(v) : LocalDate.parse(v).atStartOfDay();
+                return t.atZone(ZoneId.systemDefault()).toInstant();
+            } catch (DateTimeParseException e) {
+                System.err.println("Ignoring invalid ETERNITY_GPU_HIGHSCORE_SINCE=" + setting + ", using the default");
             }
-            if (scored > 0 || skippedSeeds > 0) {
-                String conflictSummary = "none scored";
-                if (!harvestConflicts.isEmpty()) {
-                    List<Integer> sorted = new ArrayList<>(harvestConflicts);
-                    java.util.Collections.sort(sorted);
-                    conflictSummary = String.format("best=%d median=%d worst=%d",
-                            sorted.get(0), sorted.get(sorted.size() / 2), sorted.get(sorted.size() - 1));
-                }
-                logger.info("Harvest: scored {} new board(s), skipped {} seed replay(s), conflicts[{}]",
-                        scored, skippedSeeds, conflictSummary);
+        }
+        return doubleBreak ? null : LocalDateTime.parse(SINGLE_BREAK_SINCE).atZone(ZoneId.systemDefault()).toInstant();
+    }
+
+    /** The {@code sample} deepest picks, then every further pick at {@code extraMinDepth} or deeper; deepest first. A sample of 0 keeps them all. */
+    static List<HarvestSelector.Pick> pickForScoring(List<HarvestSelector.Pick> picks, int sample, int extraMinDepth) {
+        List<HarvestSelector.Pick> sorted = new ArrayList<>(picks);
+        sorted.sort(Comparator.comparingInt(HarvestSelector.Pick::depth).reversed());
+        if (sample <= 0) return sorted;
+        int end = Math.min(sample, sorted.size());
+        while (end < sorted.size() && sorted.get(end).depth() >= extraMinDepth) end++;
+        return new ArrayList<>(sorted.subList(0, end));
+    }
+
+    /**
+     * Hands every board the population has not yet shown to the scoring thread. This is only the
+     * cheap part (one copy of the thread boards plus a hash per thread): the ~1 s per board of
+     * actually completing and scoring one happens off this thread, so the GPU is never kept waiting.
+     */
+    private static void harvestPopulation(BlackwoodGpuEngine engine, int[] threadDepths) {
+        try {
+            int[] allBoards = engine.readThreadBestBoards(threadDepths.length);
+            HarvestSelector.Selection selection = harvestSelector.select(allBoards, threadDepths);
+            List<HarvestSelector.Pick> chosen = pickForScoring(selection.picks(), HARVEST_SAMPLE, EXTRA_MIN_DEPTH);
+
+            int dropped = 0;
+            int shallowest = Integer.MAX_VALUE;
+            int deepest = 0;
+            for (HarvestSelector.Pick pick : chosen) {
+                dropped += harvestScorer.submit(pick.depth(), pick.board());
+                shallowest = Math.min(shallowest, pick.depth());
+                deepest = Math.max(deepest, pick.depth());
+            }
+            if (!selection.picks().isEmpty() || selection.seedReplays() > 0) {
+                logger.info("Harvest: {} new board(s) found, queued the {} deepest{}, left {} shallower unscored; skipped {} seed replay(s) and {} duplicate(s); {} waiting to be scored, {} dropped for lack of room; new thread records by depth: {}",
+                        selection.picks().size(), chosen.size(),
+                        chosen.isEmpty() ? "" : " (depth " + shallowest + ".." + deepest + ", beyond the first " + HARVEST_SAMPLE + " only boards at depth " + EXTRA_MIN_DEPTH + " or more)",
+                        selection.picks().size() - chosen.size(),
+                        selection.seedReplays(), selection.duplicates(), harvestScorer.pending(), dropped,
+                        describeRecordDepths(selection.picks()));
             }
         } catch (Exception e) {
             logger.warn("Population harvest failed", e);
@@ -422,25 +515,64 @@ public class BlackwoodGpuRunner {
     }
 
     /**
-     * Same cell-wise identity as {@link #fingerprintOf}, but built from a seed's step-ordered
-     * encoding. The two must agree exactly or seed replays won't be recognised in the harvest.
+     * Feeds one launch's deep-board buffer to the intake and, when the score file asks for it, queues the
+     * boards whose first 236 cells are new for scoring.
      */
-    private static String fingerprintOfSeed(BwSeedLoader.Seed seed, int[] stepBoardIdx) {
-        int[] byBoardIdx = new int[256];
-        java.util.Arrays.fill(byBoardIdx, -1);
-        for (int step = 0; step < seed.depth(); step++) {
-            byBoardIdx[stepBoardIdx[step]] = seed.stepEncoded()[step];
+    private static void handleDeepCapture(BlackwoodGpuEngine.DeepCapture deep, long nodesTaken) {
+        if (deep == null) return;
+        try {
+            List<HarvestSelector.Pick> fresh = deepIntake.accept(deep.flat(), deep.captured(), deep.arrivals(),
+                    deep.arrivalsByDepth(), nodesTaken);
+            int scoreMin = deepIntake.scoreMinDepth(System.currentTimeMillis());
+            if (scoreMin > 0) {
+                for (HarvestSelector.Pick pick : fresh) {
+                    if (pick.depth() >= scoreMin) harvestScorer.submit(pick.depth(), pick.board());
+                }
+            }
+            String summary = deepIntake.summaryIfDue(DEEP_REPORT_LAUNCHES, DEEP_CAPTURE_MIN_DEPTH);
+            if (summary != null) logger.info(summary);
+        } catch (Exception e) {
+            logger.warn("Deep-board intake failed", e);
         }
-        StringBuilder sb = new StringBuilder(1024);
-        for (int i = 0; i < 256; i++) {
-            if (byBoardIdx[i] < 0) { sb.append("..,"); continue; }
-            sb.append(byBoardIdx[i] >> 2).append(':').append(byBoardIdx[i] & 3).append(',');
+    }
+
+    /** "250:170 251:12 ..." for the picks at depth 250 or more, so the harvest line can be set beside the deep-board counts. */
+    private static String describeRecordDepths(List<HarvestSelector.Pick> picks) {
+        int[] byDepth = new int[257];
+        for (HarvestSelector.Pick pick : picks) byDepth[pick.depth()]++;
+        StringBuilder sb = new StringBuilder();
+        for (int d = 250; d <= 256; d++) {
+            if (byDepth[d] > 0) sb.append(sb.length() == 0 ? "" : " ").append(d).append(':').append(byDepth[d]);
         }
-        return sb.toString();
+        return sb.length() == 0 ? "none" : sb.toString();
+    }
+
+    /** Runs on the scoring thread. */
+    private static void scoreHarvested(int depth, int[] board, BwPiece[] pieceByNumber,
+                                       PieceInventory inventory, Path outputDir) {
+        int conflicts = evaluateAndMaybeSave(board, depth, pieceByNumber, inventory, outputDir, false);
+        if (conflicts < 0) return; // already logged as a failure
+        reportedConflicts.add(conflicts);
+        reportedShallowest = Math.min(reportedShallowest, depth);
+        reportedDeepest = Math.max(reportedDeepest, depth);
+        if (reportedConflicts.size() >= SCORING_REPORT_EVERY) {
+            java.util.Collections.sort(reportedConflicts);
+            int n = reportedConflicts.size();
+            int atMost14 = 0;
+            for (int c : reportedConflicts) if (c <= 14) atMost14++;
+            logger.info("Harvest: scored {} board(s) at depth {}..{}, conflicts[best={} median={} worst={}, {} at 14 or fewer], {}, {}, {}, {} waiting",
+                    n, reportedShallowest, reportedDeepest,
+                    reportedConflicts.get(0), reportedConflicts.get(n / 2), reportedConflicts.get(n - 1), atMost14,
+                    dk.puzzle.tools.TailOptimizer.stats(), dk.puzzle.tools.PairMovePolish.stats(), dk.puzzle.tools.PlateauLns.stats(),
+                    harvestScorer.pending());
+            reportedConflicts.clear();
+            reportedShallowest = Integer.MAX_VALUE;
+            reportedDeepest = 0;
+        }
     }
 
     /** Cell-wise (pieceNumber,rotation) identity, for skipping boards already scored. */
-    private static String fingerprintOf(int[] board) {
+    static String fingerprintOf(int[] board) {
         StringBuilder sb = new StringBuilder(1024);
         for (int i = 0; i < 256; i++) {
             if (board[i] == -1) { sb.append("..,"); continue; }
@@ -456,12 +588,16 @@ public class BlackwoodGpuRunner {
     }
 
     /**
+     * Synchronized because the scoring thread and the launch loop (a new depth record, see
+     * trySave) both come through here, and the save/dedupe/prune bookkeeping below is not built for
+     * two callers at once.
+     *
      * @return the board's post-completion conflict count, whether or not it was saved, or -1 if
      *   scoring failed. Callers that only want the side effect (see trySave) can ignore it;
-     *   harvestPopulation uses it to summarise the population's current quality in one line.
+     *   scoreHarvested uses it to summarise the population's current quality.
      */
-    private static int evaluateAndMaybeSave(int[] board, int maxSolveIndex, BwPiece[] pieceByNumber,
-                                            PieceInventory inventory, Path outputDir, boolean depthRecord) {
+    private static synchronized int evaluateAndMaybeSave(int[] board, int maxSolveIndex, BwPiece[] pieceByNumber,
+                                                         PieceInventory inventory, Path outputDir, boolean depthRecord) {
         try {
             BwRotatedPiece[] rotatedBoard = new BwRotatedPiece[256];
             for (int i = 0; i < 256; i++) {
@@ -483,7 +619,8 @@ public class BlackwoodGpuRunner {
                 // be made rotation-aware themselves. See HoleSolver.unRotateForExport() javadoc.
                 decoded = HoleSolver.unRotateForExport(decoded, BlackwoodSolver.ROTATE_INSTANCE_DEGREES);
             }
-            HoleSolver.ConflictSolveResult result = HoleSolver.solveConflicts(decoded, inventory, false, SCORING_TRIALS);
+            HoleSolver.ConflictSolveResult result = HoleSolver.solveConflicts(decoded, inventory, false, SCORING_TRIALS,
+                    BlackwoodSolver.ROTATE_INSTANCE_DEGREES);
             int[] completed = result.bestBoard();
             int conflicts = countConflicts(completed);
             // Checked directly against the board, independent of repair's own bookkeeping, so this
@@ -497,32 +634,30 @@ public class BlackwoodGpuRunner {
                     ? Integer.MAX_VALUE : Math.max(alwaysSaveAtOrBelow(), bestOnDisk + 1);
             boolean exact = result.repairedBoard() == null;
             boolean budgetExhausted = result.anyRegionBudgetExhausted();
+            // The real, playable link for the COMPLETED board -- distinct from the partial-board
+            // `link` computed above, which still has holes and is only an intermediate value here.
+            String completedLink = dk.puzzle.io.BucasExporter.exportBoard(completed);
             if (conflicts > keepThreshold) {
-                // Harvest rejects most of what it scores by design, so this is the dominant line
-                // volume in this log once enabled at info level.
                 if (depthRecord) {
-                    logger.info("Depth record at {} pieces completed to {} conflicts -- not within 1 of best-on-disk ({}), not saving, exact={}, budgetExhausted={}, fiveClueCompliant={}",
-                            maxSolveIndex, conflicts, bestOnDisk, exact, budgetExhausted, fiveClueTag);
-                } else {
-                    logger.info("Harvested board at {} pieces completed to {} conflicts (best-on-disk {}), not saving, exact={}, budgetExhausted={}, fiveClueCompliant={}",
-                            maxSolveIndex, conflicts, bestOnDisk, exact, budgetExhausted, fiveClueTag);
+                    logger.info("Depth record at {} pieces completed to {} conflicts -- not within 1 of best-on-disk ({}), not saving, exact={}, budgetExhausted={}, fiveClueCompliant={}: {}",
+                            maxSolveIndex, conflicts, bestOnDisk, exact, budgetExhausted, fiveClueTag, completedLink);
+                } else if (conflicts <= BOARD_LOG_MAX_CONFLICTS) {
+                    logger.info("Harvested board at {} pieces completed to {} conflicts (best-on-disk {}), not saving, exact={}, budgetExhausted={}, fiveClueCompliant={}: {}",
+                            maxSolveIndex, conflicts, bestOnDisk, exact, budgetExhausted, fiveClueTag, completedLink);
                 }
+                appendScoredBoardRow(maxSolveIndex, conflicts, depthRecord ? "depth-record" : "harvest", "rejected");
                 return conflicts;
             }
 
             // Dedupe on the completed board, not the partial one it came from -- see
-            // savedCompletedBoards for why the partial-level seed filter is insufficient. This is
-            // also the real, playable link for the COMPLETED board -- distinct from the partial-board
-            // `link` computed above, which still has holes and is only an intermediate value here.
-            String completedLink = dk.puzzle.io.BucasExporter.exportBoard(completed);
+            // savedCompletedBoards for why a check on the partial board is not enough.
             String boardHash = sha256Hex(completedLink);
-            if (!savedCompletedBoards.add(boardHash)) {
-                logger.info("Completed board at {} conflicts already saved (possibly in an earlier run), skipping duplicate",
-                        conflicts);
+            if (savedCompletedBoards.contains(boardHash)) {
+                logger.info("Completed board at {} conflicts already saved (possibly in an earlier run), skipping duplicate: {}",
+                        conflicts, completedLink);
+                appendScoredBoardRow(maxSolveIndex, conflicts, depthRecord ? "depth-record" : "harvest", "duplicate");
                 return conflicts;
             }
-            appendSavedBoardHash(outputDir, boardHash);
-
             Files.createDirectories(outputDir);
             String timeId = LocalTime.now().format(DateTimeFormatter.ofPattern("HHmmss_SSS"));
             String prefix = "Errors" + conflicts + "_Base" + maxSolveIndex + "_" + timeId;
@@ -530,11 +665,15 @@ public class BlackwoodGpuRunner {
                     inventory, result.finalBoard(), result.repairedBoard());
             HoleSolver.writeRawBoardFile(outputDir.resolve(prefix + "_RawBoard.txt").toString(), inventory, completed);
             Files.writeString(outputDir.resolve(prefix + "_baseboard.txt"), boardString);
+            // Remembered only once the files are on disk: a failed write must not leave the board marked as saved.
+            savedCompletedBoards.add(boardHash);
+            appendSavedBoardHash(outputDir, boardHash);
             logger.info("SAVED [{}]: {} pieces, {} conflicts -> {}, exact={}, budgetExhausted={}, fiveClueCompliant={}",
                     depthRecord ? "depth-record" : "harvest", maxSolveIndex, conflicts, prefix, exact, budgetExhausted, fiveClueTag);
             logger.info("COMPLETED_LINK {}_RawBoard.txt: {}", prefix, completedLink);
             appendCompletedLink(prefix, conflicts, maxSolveIndex, completedLink);
             DriveUploader.uploadRecord(prefix, conflicts, completedLink, "GPU");
+            appendScoredBoardRow(maxSolveIndex, conflicts, depthRecord ? "depth-record" : "harvest", "saved");
 
             pruneAboveThreshold(outputDir, conflicts);
             return conflicts;
@@ -546,7 +685,7 @@ public class BlackwoodGpuRunner {
 
     /** Kept package-private for the harnesses; the runner itself only needs the two wrappers above. */
     static int harvestedCount() {
-        return harvestedFingerprints.size();
+        return harvestSelector.seenCount();
     }
 
     /**
@@ -568,17 +707,33 @@ public class BlackwoodGpuRunner {
         }
     }
 
-    /** Edge conflicts among ALL 256 cells of a fully hole-filled board (empty cells are not expected here). */
-    static int countConflicts(int[] board) {
-        int conflicts = 0;
-        for (int r = 0; r < 16; r++) {
-            for (int c = 0; c < 16; c++) {
-                int i = r * 16 + c;
-                if (c < 15 && PieceUtils.getEast(board[i]) != PieceUtils.getWest(board[i + 1])) conflicts++;
-                if (r < 15 && PieceUtils.getSouth(board[i]) != PieceUtils.getNorth(board[i + 16])) conflicts++;
-            }
+    /**
+     * Appends one row per scored board to {@link #SCORED_BOARDS_LOG}, the only place the rejected
+     * ones are all recorded. Best-effort, like every other piece of bookkeeping here.
+     */
+    private static void appendScoredBoardRow(int depth, int conflicts, String source, String outcome) {
+        try {
+            Files.createDirectories(SCORED_BOARDS_LOG.getParent());
+            String header = Files.exists(SCORED_BOARDS_LOG) ? "" : "time\tdepth\tconflicts\tsource\toutcome" + System.lineSeparator();
+            String timestamp = java.time.LocalDateTime.now()
+                    .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+            String row = String.format("%s\t%d\t%d\t%s\t%s%n", timestamp, depth, conflicts, source, outcome);
+            Files.writeString(SCORED_BOARDS_LOG, header + row, java.nio.charset.StandardCharsets.UTF_8,
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+        } catch (IOException e) {
+            logger.warn("Could not append to {}", SCORED_BOARDS_LOG, e);
         }
-        return conflicts;
+    }
+
+    /**
+     * Edge conflicts among ALL 256 cells of a fully hole-filled board (empty cells are not expected here): inner
+     * mismatches plus frame edges that are not grey -- the same definition as TailOptimizer.countConflicts and the
+     * physical-layout header. Counting only the inner edges let the hole-filling trade a frame violation for an inner
+     * gain and still save the board under the lower label (78 of 998 saved GPU boards, for example
+     * Errors13_Base252_034441_378, whose header says 15).
+     */
+    static int countConflicts(int[] board) {
+        return BlackwoodSolver.countConflicts(board);
     }
 
     private static String fiveClueComplianceLogTag(int[] completed, PieceInventory inventory) {

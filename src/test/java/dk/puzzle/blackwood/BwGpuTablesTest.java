@@ -57,11 +57,11 @@ class BwGpuTablesTest {
     }
 
     private static int unpackBreakCount(int rec) {
-        return (rec >> 26) & 0x1;
+        return (rec >> 26) & 0x3;
     }
 
     private static int unpackHeuristicCount(int rec) {
-        return (rec >> 27) & 0x7;
+        return (rec >> 28) & 0x7;
     }
 
     private static BwRotatedPiece unpack(int rec) {
@@ -74,7 +74,7 @@ class BwGpuTablesTest {
         int[] pieceNumbers = {1, 256};
         int[] sides = {0, 22};
         int[] rotations = {0, 1, 2, 3};
-        int[] breakCounts = {0, 1};
+        int[] breakCounts = {0, 1, 2}; // 2 added 2026-09-12: breakCount widened to 2 bits for DOUBLE_BREAK_STEP
         int[] heuristicCounts = {0, 4};
 
         for (int pn : pieceNumbers) {
@@ -179,6 +179,22 @@ class BwGpuTablesTest {
         assertArrayEquals(solver.heuristicArray, tables.heuristicArray());
     }
 
+    /** The kernel's scan has no length: it stops on the END record, so one must follow every list and nothing inside a list may look like one. */
+    @Test
+    void testEveryListIsFollowedByAnEndRecord() {
+        int[] payload = tables.payload();
+        int lists = 0, candidates = 0;
+        for (int idx = 0; idx < tables.csrOffset().length; idx++) {
+            int offset = tables.csrOffset()[idx], count = tables.csrCount()[idx];
+            if (count > 0) { lists++; candidates += count; assertTrue(offset > 0, "0 means 'just entered' in the kernel"); }
+            assertEquals(BwGpuTables.END_RECORD, payload[offset + count], "list " + idx);
+            for (int i = 0; i < count; i++) assertTrue(unpackBreakCount(payload[offset + i]) <= 2, "list " + idx + " entry " + i);
+        }
+        assertEquals(3, unpackBreakCount(BwGpuTables.END_RECORD));
+        assertEquals(1 + lists + candidates, payload.length, "nothing but the lists, their END records and the one at 0");
+        assertTrue(tables.bottomRawPayload().length + 23 <= 96, "the kernel adds an END record per left colour to its 96-entry bottom table");
+    }
+
     @Test
     void testCornersKeyZeroIsNonEmpty() {
         // Step 0's seed pick depends on this being non-empty -- BlackwoodSolver.prepare() already
@@ -196,5 +212,29 @@ class BwGpuTablesTest {
                 "payload size " + tables.payload().length + " exceeds the planned 50,000 headroom -- re-check BlackwoodGpuEngine's buffer sizing before proceeding");
         assertTrue(tables.bottomRawPayload().length < 96,
                 "bottomRawPayload size " + tables.bottomRawPayload().length + " exceeds the planned 96 headroom");
+    }
+
+    /**
+     * 2026-09-12: DOUBLE_BREAK_ENABLED (ported from Eternity2_CPU) roughly 10x's payload size --
+     * breakCount==2 requires BOTH sides to mismatch (22x22 raw combinations per rotation) vs.
+     * breakCount<=1's single exact-match point or one-sided 22-wide cross. Caught by an actual
+     * smoke-test run against real GPU hardware, not by this class's other tests (which all share
+     * the flag-off @BeforeAll fixture) -- this guards against MAX_PAYLOAD_SIZE regressing below the
+     * flag-on size without anything failing until BlackwoodGpuEngine.uploadTables throws at runtime.
+     */
+    @Test
+    void testDoubleBreakEnabledPayloadSizeIsWithinPlannedHeadroom() throws Exception {
+        BwUtil.DOUBLE_BREAK_ENABLED = true;
+        try {
+            BlackwoodSolver doubleBreakSolver = new BlackwoodSolver(190, Path.of("build", "test-output"), 1, PIECES_PATH);
+            doubleBreakSolver.prepare();
+            BwGpuTables.GpuTableSet doubleBreakTables = BwGpuTables.build(doubleBreakSolver);
+            System.out.println("BwGpuTables real payload size (DOUBLE_BREAK_ENABLED): " + doubleBreakTables.payload().length + " (headroom target: 500,000)");
+            assertTrue(doubleBreakTables.payload().length < 500_000,
+                    "payload size " + doubleBreakTables.payload().length
+                            + " exceeds the planned 500,000 headroom -- re-check BlackwoodGpuEngine's buffer sizing before proceeding");
+        } finally {
+            BwUtil.DOUBLE_BREAK_ENABLED = false; // restore -- static flag, must not leak into other tests
+        }
     }
 }

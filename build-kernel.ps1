@@ -25,9 +25,14 @@ if ($null -eq (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
     }
 }
 
-nvcc -ptx -O3 -arch=$Arch `
-    (Join-Path $root "SolveBlackwoodKernel.cu") `
-    -o (Join-Path $root "SolveBlackwoodKernel.ptx")
+$srcFile = Join-Path $root "SolveBlackwoodKernel.cu"
+$outFile = Join-Path $root "SolveBlackwoodKernel.ptx"
+# Splatted args array, not an inline backtick-continued command: the latter silently passed the
+# literal text "-arch=$Arch" (dollar sign and all) through to nvcc instead of interpolating it.
+# This form is also more robust in general when a native exe's argv is reconstructed by
+# PowerShell across a line continuation.
+$nvccArgs = @("-ptx", "-O3", "-arch=$Arch", $srcFile, "-o", $outFile)
+& nvcc @nvccArgs
 
 if ($LASTEXITCODE -ne 0) { throw "nvcc failed with exit code $LASTEXITCODE" }
 Write-Output "Built SolveBlackwoodKernel.ptx (arch $Arch)"

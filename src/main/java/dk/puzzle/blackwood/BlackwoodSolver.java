@@ -37,10 +37,6 @@ public class BlackwoodSolver {
 
     static final long DEFAULT_NODE_CAP = parseLongEnv("ETERNITY_NODE_CAP", 50_000_000_000L); // matches C# `node_count > 50000000000`
     private static final int DEFAULT_SAVE_THRESHOLD = 239;
-    // See BlackwoodGpuRunner's alwaysSaveAtOrBelow() for the full rationale: the save/retention
-    // window is normally "within 1 of best-on-disk", which tightens forever as the record improves.
-    // This floor keeps results at or below it permanently save-worthy regardless. Mirror any change
-    // in BlackwoodGpuRunner.java, the CPU repo's copy of this file, and Util.cs's PruneAboveThreshold.
     private static final int ATTEMPTS_PER_WORKER_PER_BATCH = 5;
     private static final int SCORING_TRIALS = 5000;
 
@@ -232,9 +228,16 @@ public class BlackwoodSolver {
                 boardPieces.stream().filter(p -> p.pieceNumber() == num).findFirst()
                         .orElseThrow(() -> new IllegalStateException("Hint piece " + num + " not found in piece set"));
 
-        Random rand = new Random(); // one instance reused across this whole prepare() call, matches C#'s lifetime
+        // Mints an INDEPENDENT Random per table below (see freshTableRandom) instead of every table
+        // drawing from one shared sequential stream. Ported from Eternity2_CPU's double-breaks
+        // branch: DOUBLE_BREAK_ENABLED widens topSides/rightSidesWithBreaks/middlesWithBreak (more
+        // candidates pass addCandidateIfValid), which shifts how many rand draws THOSE tables
+        // consume -- with one shared stream, that desynced the tie-break jitter of every table built
+        // afterward too, including middlesNoBreak. Still a fresh, unseeded realization every
+        // prepare() call overall, matching C#'s lifetime -- only the cross-table coupling is removed.
+        Random rand = new Random();
 
-        corners = buildTable(cornerPieces, false, null, rand);
+        corners = buildTable(cornerPieces, false, null, freshTableRandom(rand));
 
         List<BwUtil.RotatedCandidate> sidesNoBreak = new ArrayList<>();
         for (BwPiece p : sidePieces) {
@@ -246,20 +249,20 @@ public class BlackwoodSolver {
         }
 
         bottomSidePiecesRotated = BwUtil.groupByLeftBottom(filterRotation(sidesNoBreak, 0)); // raw, unsorted
-        leftSides = BwUtil.sortAndFreezeByScore(BwUtil.groupByLeftBottom(filterRotation(sidesNoBreak, 1)), rand);
-        rightSidesWithoutBreaks = BwUtil.sortAndFreezeByScore(BwUtil.groupByLeftBottom(filterRotation(sidesNoBreak, 3)), rand);
-        topSides = BwUtil.sortAndFreezeByScore(BwUtil.groupByLeftBottom(filterRotation(sidesWithBreak, 2)), rand);
-        rightSidesWithBreaks = BwUtil.sortAndFreezeByScore(BwUtil.groupByLeftBottom(filterRotation(sidesWithBreak, 3)), rand);
+        leftSides = BwUtil.sortAndFreezeByScore(BwUtil.groupByLeftBottom(filterRotation(sidesNoBreak, 1)), freshTableRandom(rand));
+        rightSidesWithoutBreaks = BwUtil.sortAndFreezeByScore(BwUtil.groupByLeftBottom(filterRotation(sidesNoBreak, 3)), freshTableRandom(rand));
+        topSides = BwUtil.sortAndFreezeByScore(BwUtil.groupByLeftBottom(filterRotation(sidesWithBreak, 2)), freshTableRandom(rand));
+        rightSidesWithBreaks = BwUtil.sortAndFreezeByScore(BwUtil.groupByLeftBottom(filterRotation(sidesWithBreak, 3)), freshTableRandom(rand));
 
-        middlesWithBreak = buildTable(middlePieces, true, null, rand);
-        middlesNoBreak = buildTable(middlePieces, false, null, rand);
-        southStart = buildTable(middlePieces, false, rp -> rp.topSide() == 6, rand);
-        westStart = buildTable(middlePieces, false, rp -> rp.rightSide() == 11, rand);
-        start = buildTable(List.of(hintPiece.apply(139)), false, rp -> rp.rotations() == startPin.rotation(), rand);
-        hint208 = buildTable(List.of(hintPiece.apply(208)), true, rp -> rp.rotations() == pin208.rotation(), rand);
-        hint255 = buildTable(List.of(hintPiece.apply(255)), true, rp -> rp.rotations() == pin255.rotation(), rand);
-        hint181 = buildTable(List.of(hintPiece.apply(181)), true, rp -> rp.rotations() == pin181.rotation(), rand);
-        hint249 = buildTable(List.of(hintPiece.apply(249)), true, rp -> rp.rotations() == pin249.rotation(), rand);
+        middlesWithBreak = buildTable(middlePieces, true, null, freshTableRandom(rand));
+        middlesNoBreak = buildTable(middlePieces, false, null, freshTableRandom(rand));
+        southStart = buildTable(middlePieces, false, rp -> rp.topSide() == 6, freshTableRandom(rand));
+        westStart = buildTable(middlePieces, false, rp -> rp.rightSide() == 11, freshTableRandom(rand));
+        start = buildTable(List.of(hintPiece.apply(139)), false, rp -> rp.rotations() == startPin.rotation(), freshTableRandom(rand));
+        hint208 = buildTable(List.of(hintPiece.apply(208)), true, rp -> rp.rotations() == pin208.rotation(), freshTableRandom(rand));
+        hint255 = buildTable(List.of(hintPiece.apply(255)), true, rp -> rp.rotations() == pin255.rotation(), freshTableRandom(rand));
+        hint181 = buildTable(List.of(hintPiece.apply(181)), true, rp -> rp.rotations() == pin181.rotation(), freshTableRandom(rand));
+        hint249 = buildTable(List.of(hintPiece.apply(249)), true, rp -> rp.rotations() == pin249.rotation(), freshTableRandom(rand));
 
         if (corners[0] == null || corners[0].length == 0) {
             throw new IllegalStateException("corners[0] is empty -- no corner piece qualifies for LeftBottom=0; step-0 seeding would fail.");
@@ -268,7 +271,7 @@ public class BlackwoodSolver {
         BwUtil.BoardOrder order = BwUtil.getBoardOrder();
         boardOrderRow = order.rows();
         boardOrderCol = order.cols();
-        breakArray = BwUtil.getBreakArray();
+        breakArray = BwUtil.getBreakArray(NON_CENTER_HINTS_ENABLED);
         heuristicArray = BwUtil.getHeuristicArray();
 
         int firstBreakIndex = BwUtil.firstBreakIndex();
@@ -348,6 +351,15 @@ public class BlackwoodSolver {
             }
             masterPieceLookup[mplIndex] = filtered;
         }
+    }
+
+    /**
+     * Mints an independently-seeded Random for one table's own tie-break jitter, drawing exactly
+     * one long from the shared per-batch seed source regardless of how many candidates that table
+     * ends up with -- see prepare()'s own comment on why this matters.
+     */
+    private static Random freshTableRandom(Random seedSource) {
+        return new Random(seedSource.nextLong());
     }
 
     private BwRotatedPiece[][] buildTable(List<BwPiece> pieces, boolean allowBreaks, Predicate<BwRotatedPiece> filter, Random rand) {
@@ -457,10 +469,16 @@ public class BlackwoodSolver {
             boolean foundPiece = false;
             if (candidates != null) {
                 int breaksThisTurn = breakArray[solveIndex] - cumulativeBreaks[solveIndex - 1];
+                // A candidate needing 2 simultaneous breaks is only meant to be reachable at
+                // BwUtil.DOUBLE_BREAK_STEP -- see BwUtil for the full rationale and the CPU repo's
+                // measurement of what happens without this scoping. No-op when DOUBLE_BREAK_ENABLED
+                // is off, since no table ever contains breakCount==2 entries in that case.
+                int effectiveBreakCap = (BwUtil.DOUBLE_BREAK_ENABLED && solveIndex == BwUtil.DOUBLE_BREAK_STEP)
+                        ? breaksThisTurn : Math.min(breaksThisTurn, 1);
                 int tryIndex = pieceIndexToTryNext[solveIndex];
 
                 for (int i = tryIndex; i < candidates.length; i++) {
-                    if (candidates[i].breakCount() > breaksThisTurn) {
+                    if (candidates[i].breakCount() > effectiveBreakCap) {
                         break;
                     }
 
@@ -501,7 +519,8 @@ public class BlackwoodSolver {
             if (ROTATE_INSTANCE_DEGREES != 0) {
                 decoded = HoleSolver.unRotateForExport(decoded, ROTATE_INSTANCE_DEGREES);
             }
-            HoleSolver.ConflictSolveResult result = HoleSolver.solveConflicts(decoded, inventory, false, SCORING_TRIALS);
+            HoleSolver.ConflictSolveResult result = HoleSolver.solveConflicts(decoded, inventory, false, SCORING_TRIALS,
+                    ROTATE_INSTANCE_DEGREES);
             int[] completed = result.bestBoard();
             int conflicts = countConflicts(completed);
             String fiveClueTag = fiveClueComplianceLogTag(completed);
@@ -581,8 +600,13 @@ public class BlackwoodSolver {
         }
     }
 
+    // See BlackwoodGpuRunner's alwaysSaveAtOrBelow() for the full rationale: the save/retention
+    // window is normally "within 1 of best-on-disk", which tightens forever as the record improves.
+    // This floor keeps results at or below it permanently save-worthy regardless. Mirror any change
+    // in BlackwoodGpuRunner.java, the CPU repo's copy of this file, and Util.cs's PruneAboveThreshold.
+    // 2026-10-20: 12 -> 13 without hints, see BlackwoodGpuRunner's alwaysSaveAtOrBelow().
     private static int alwaysSaveAtOrBelow() {
-        return parseIntEnv("ETERNITY_SAVE_FLOOR", NON_CENTER_HINTS_ENABLED ? 18 : 12);
+        return parseIntEnv("ETERNITY_SAVE_FLOOR", NON_CENTER_HINTS_ENABLED ? 18 : 13);
     }
 
     /** "5/5", "N/5 (failed=[...])", or "n/a" when hints are off -- see BlackwoodGpuRunner's copy for why this is not gated on rotation. */
@@ -592,13 +616,22 @@ public class BlackwoodSolver {
         return c.isFullyCompliant() ? "5/5" : c.matchedCount() + "/5 (failed=" + c.failedPieces() + ")";
     }
 
-    private static int countConflicts(int[] board) {
+    /**
+     * Edge conflicts among all 256 cells of a hole-filled board: inner mismatches plus frame edges that are not
+     * grey. The single definition every caller shares; counting only the inner edges let
+     * hole-filling trade a frame violation for an inner gain and still be saved under the lower label.
+     */
+    static int countConflicts(int[] board) {
         int conflicts = 0;
         for (int r = 0; r < 16; r++) {
             for (int c = 0; c < 16; c++) {
                 int i = r * 16 + c;
                 if (c < 15 && PieceUtils.getEast(board[i]) != PieceUtils.getWest(board[i + 1])) conflicts++;
                 if (r < 15 && PieceUtils.getSouth(board[i]) != PieceUtils.getNorth(board[i + 16])) conflicts++;
+                if (r == 0 && PieceUtils.getNorth(board[i]) != PieceUtils.BORDER_COLOR) conflicts++;
+                if (r == 15 && PieceUtils.getSouth(board[i]) != PieceUtils.BORDER_COLOR) conflicts++;
+                if (c == 0 && PieceUtils.getWest(board[i]) != PieceUtils.BORDER_COLOR) conflicts++;
+                if (c == 15 && PieceUtils.getEast(board[i]) != PieceUtils.BORDER_COLOR) conflicts++;
             }
         }
         return conflicts;
