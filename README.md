@@ -4,6 +4,8 @@ A CUDA-native port of [Joshua Blackwood's Eternity II solver](https://github.com
 running his chronological-backtracking search as thousands of independent depth-first searches
 on the GPU, with each thread's search state persisting across kernel launches.
 
+*Last updated December 2026: packed kernel, about 3.5 billion nodes a second on an RTX 5070 Laptop.*
+
 The [Eternity II puzzle](https://en.wikipedia.org/wiki/Eternity_II_puzzle) is a 16×16
 edge-matching puzzle with 480 internal edges. It has never been solved. The $2,000,000 prize
 went unclaimed when the competition closed in 2010, and no complete solution has been published
